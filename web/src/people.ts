@@ -23,6 +23,7 @@ import * as typeahead from "./typeahead.ts";
 import {is_user_in_setting_group} from "./user_groups.ts";
 import {user_settings} from "./user_settings.ts";
 import * as util from "./util.ts";
+import * as watchdog from "./watchdog.ts";
 
 export type ProfileDatum = z.infer<typeof profile_datum_schema>;
 export type User = z.infer<typeof user_schema>;
@@ -539,6 +540,20 @@ export function pm_with_user_ids(message: Message | MessageWithBooleans): number
     return sorted_other_user_ids(user_ids);
 }
 
+// A permalink to a direct message conversation lists everyone in it,
+// so that it opens the same conversation for each of them.
+function dm_perma_slug(all_user_ids: number[]): string {
+    let suffix;
+
+    if (all_user_ids.length >= 3) {
+        suffix = "group";
+    } else {
+        suffix = "dm";
+    }
+
+    return all_user_ids.join(",") + "-" + suffix;
+}
+
 export function pm_perma_link(message: Message): string | undefined {
     const user_ids = all_user_ids_in_pm(message);
 
@@ -546,16 +561,7 @@ export function pm_perma_link(message: Message): string | undefined {
         return undefined;
     }
 
-    let suffix;
-
-    if (user_ids.length >= 3) {
-        suffix = "group";
-    } else {
-        suffix = "dm";
-    }
-
-    const slug = user_ids.join(",") + "-" + suffix;
-    const url = "#narrow/dm/" + slug;
+    const url = "#narrow/dm/" + dm_perma_slug(user_ids);
     return url;
 }
 
@@ -604,64 +610,22 @@ export function user_ids_to_full_names_array(user_ids: number[]): string[] {
     return names;
 }
 
-export function user_ids_to_slug(user_ids: number[]): string | undefined {
-    if (user_ids.length === 0 || !is_valid_user_ids(user_ids)) {
-        return undefined;
+export function user_ids_to_slug(user_ids: number[]): string {
+    const ids = String(user_ids);
+    if (user_ids.length > 1) {
+        return ids + "-group";
     }
 
-    let slug = String(user_ids);
-    slug += "-";
-    if (user_ids.length === 1 && user_ids[0] !== undefined) {
-        const person = get_by_user_id(user_ids[0]);
-        assert(person !== undefined, "Unknown person in user_ids_string_to_slug");
-        slug += get_slug_from_full_name(person.full_name);
-    } else {
-        slug += "group";
+    const user_id = user_ids[0];
+    if (user_id === undefined || !is_valid_user_id(user_id)) {
+        return ids;
     }
-    return slug;
+    return ids + "-" + get_slug_from_full_name(get_by_user_id(user_id).full_name);
 }
 
-export function user_ids_string_to_slug(user_ids_string: string): string | undefined {
+export function user_ids_string_to_slug(user_ids_string: string): string {
     const user_ids = user_ids_string_to_ids_array(user_ids_string);
     return user_ids_to_slug(user_ids);
-}
-
-export function slug_to_user_ids(slug: string): number[] | undefined {
-    /*
-        It's not super important to be flexible about
-        direct message related slugs, since you would
-        rarely post them to the web, but we do want
-        to support reasonable variations:
-
-            99-alice@example.com
-            99
-
-        Our canonical version is 99-alice@example.com,
-        and we only care about the "99" prefix.
-    */
-    const m = /^([\d,]+)(-.*)?/.exec(slug);
-    if (m) {
-        const user_ids_string = m[1]!;
-        return exclude_me_from_user_ids(split_to_ints(user_ids_string));
-    }
-    /* istanbul ignore next */
-    return undefined;
-}
-
-export function exclude_me_from_user_ids(user_ids: number[]): number[] {
-    // Exclude me from a user_ids_string UNLESS I'm the
-    // only one in it.
-
-    if (user_ids.length <= 1) {
-        // We either have a message to ourself, an empty
-        // slug, or a message to somebody else where we weren't
-        // part of the slug.
-        return user_ids;
-    }
-
-    user_ids = user_ids.filter((user_id) => !is_my_user_id(user_id));
-
-    return user_ids;
 }
 
 export function sender_is_bot(message: Message): boolean {
@@ -1498,15 +1462,19 @@ export function report_late_add(user_id: number, email: string): void {
     // who don't exist in our users data set. This can happen because
     // we're in the middle of a reload (and thus stopped our event
     // queue polling), because we are a spectator and never had an
-    // event queue in the first place, or because the first
-    // /json/events poll for this page's queue hasn't yet returned —
-    // in which case the message fetch may reference users created
-    // after the /register snapshot, and the corresponding
-    // realm_user/add event simply hasn't been delivered yet.
+    // event queue in the first place, or because no /json/events
+    // response for this page's queue has been applied yet — in which
+    // case the message fetch may reference users created after the
+    // /register snapshot, and the corresponding realm_user/add event
+    // hasn't been delivered yet, or is being stored until the initial
+    // message fetch finishes. The same applies while we are
+    // reconnecting to the events system after being suspended or
+    // offline, until we receive the events we missed.
     if (
         reload_state.is_in_progress() ||
         page_params.is_spectator ||
-        !server_events_state.has_received_first_events_response()
+        watchdog.suspects_user_is_offline() ||
+        !server_events_state.has_applied_first_events_response()
     ) {
         blueslip.log("Added user late", {user_id, email});
     } else if (!settings_data.user_can_access_all_other_users()) {

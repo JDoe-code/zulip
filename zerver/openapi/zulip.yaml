@@ -839,6 +839,7 @@ paths:
                                         "color": "#76ce90",
                                         "is_muted": false,
                                         "pin_to_top": false,
+                                        "web_left_sidebar_topics_order": 0,
                                         "audible_notifications": null,
                                         "desktop_notifications": null,
                                         "email_notifications": null,
@@ -1225,6 +1226,33 @@ paths:
                               example:
                                 {
                                   "type": "has_webex_token",
+                                  "value": true,
+                                  "id": 0,
+                                }
+                            - type: object
+                              description: |
+                                Event sent to a user's clients when the user completes the OAuth flow
+                                for the [Google Meet integration](/help/configure-call-provider).
+                                Clients need to know whether initiating Google Meet OAuth is required
+                                before creating a Google Meet call.
+
+                                **Changes**: New in Zulip 13.0 (feature level 514).
+                              properties:
+                                id:
+                                  $ref: "#/components/schemas/EventIdSchema"
+                                type:
+                                  allOf:
+                                    - $ref: "#/components/schemas/EventTypeSchema"
+                                    - enum:
+                                        - has_google_meet_token
+                                value:
+                                  type: boolean
+                                  description: |
+                                    A boolean specifying whether the user has a Google Meet access token.
+                              additionalProperties: false
+                              example:
+                                {
+                                  "type": "has_google_meet_token",
                                   "value": true,
                                   "id": 0,
                                 }
@@ -3525,6 +3553,58 @@ paths:
                             - type: object
                               additionalProperties: false
                               description: |
+                                Event sent to a user when the server finishes fetching the
+                                [URL embed data](/help/image-video-and-website-previews) for
+                                content they asked it to render via
+                                [`POST /messages/render`](/api/render-message) with
+                                `populate_url_embed_data`, if that changes the rendered
+                                content.
+
+                                Because fetching that data can be slow, the render response
+                                omits what the server did not already have; this event then
+                                delivers the content re-rendered with the fetched data, so the
+                                client can live-update what it is displaying. The event is sent
+                                to all of the user's clients.
+
+                                Clients should apply `rendered_content` only if `content` still
+                                matches what they are displaying, since the user may have
+                                edited it while the data was being fetched.
+
+                                The server tracks only the user's most recent render with
+                                `populate_url_embed_data`, across all of their clients.
+                                Requesting another, from any client, drops an earlier one
+                                that is still queued or still being fetched, as does leaving
+                                it queued for several minutes. Clients should therefore not
+                                expect this event for every render they request.
+
+                                **Changes**: New in Zulip 13.0 (feature level 513).
+                              properties:
+                                id:
+                                  $ref: "#/components/schemas/EventIdSchema"
+                                type:
+                                  allOf:
+                                    - $ref: "#/components/schemas/EventTypeSchema"
+                                    - enum:
+                                        - url_embed_data
+                                content:
+                                  type: string
+                                  description: |
+                                    The raw Markdown content that was re-rendered.
+                                rendered_content:
+                                  type: string
+                                  description: |
+                                    That content re-rendered as HTML, with the fetched URL
+                                    embed data included.
+                              example:
+                                {
+                                  "type": "url_embed_data",
+                                  "content": "https://example.com/",
+                                  "rendered_content": '<p><a href="https://example.com/">https://example.com/</a></p>\n<div class="message_embed"><a class="message_embed_image" href="https://example.com/" style="background-image: url(&quot;https://example.com/image.png&quot;)"></a><div class="data-container"><div class="message_embed_title"><a href="https://example.com/" title="Example Domain">Example Domain</a></div><div class="message_embed_description">This domain is for use in documentation examples.</div></div></div>',
+                                  "id": 0,
+                                }
+                            - type: object
+                              additionalProperties: false
+                              description: |
                                 Event sent to a user when [message flags][message-flags] are added
                                 to messages.
 
@@ -4853,9 +4933,9 @@ paths:
                             - type: object
                               additionalProperties: false
                               description: |
-                                Event sent to all users when a bot has been deactivated.
-                                Note that this is very similar to the bot_remove event
-                                and one of them will be removed soon.
+                                Event sent to the previous owner of a bot when the bot's
+                                owner is changed, unless the previous owner is an
+                                organization administrator or is deactivated.
                               properties:
                                 id:
                                   $ref: "#/components/schemas/EventIdSchema"
@@ -4871,13 +4951,13 @@ paths:
                                 bot:
                                   type: object
                                   description: |
-                                    Object containing details about the deactivated bot.
+                                    Object containing details about the bot.
                                   additionalProperties: false
                                   properties:
                                     user_id:
                                       type: integer
                                       description: |
-                                        The user ID of the deactivated bot.
+                                        The user ID of the bot.
                               example:
                                 {
                                   "type": "realm_bot",
@@ -6004,11 +6084,19 @@ paths:
                                         - 6 = Constructor Groups
                                         - 7 = Nextcloud Talk
                                         - 8 = Webex (User OAuth integration)
+                                        - 9 = Google Meet (User OAuth integration)
 
                                         Note that only one of the [Zoom integrations][zoom-video-calls] can
                                         be configured on a Zulip server.
 
-                                        **Changes**: In Zulip 12.0 (feature level 493),
+                                        Only the configured video call provider will successfully create calls
+                                        even if other [call integrations][video-calls-production] are configured
+                                        on the server.
+
+                                        **Changes**: In Zulip 13.0 (feature level 514),
+                                        added the Google Meet option.
+
+                                        In Zulip 12.0 (feature level 493),
                                         added the Webex OAuth option.
 
                                         In Zulip 12.0 (feature level 465), added the
@@ -6024,6 +6112,7 @@ paths:
                                         to disable video call UI.
 
                                         [zoom-video-calls]: https://zulip.readthedocs.io/en/latest/production/video-calls.html#zoom
+                                        [video-calls-production]: https://zulip.readthedocs.io/en/latest/production/video-calls.html
                                     waiting_period_threshold:
                                       type: integer
                                       description: |
@@ -9108,6 +9197,14 @@ paths:
       description: |
         Send a [channel message](/help/introduction-to-topics) or a
         [direct message](/help/direct-messages).
+
+        Supports the optional
+        [`Idempotency-Key`](/api/http-headers#the-idempotency-key-request-header)
+        request header, which lets clients safely retry sending a message
+        without it being sent twice.
+
+        **Changes**: Before Zulip 14.0 (feature level 529), the
+        `Idempotency-Key` request header was ignored.
       requestBody:
         required: true
         content:
@@ -9381,6 +9478,27 @@ paths:
 
                           **Changes**: New in Zulip 8.0 (feature level 229). Previously,
                           `wildcard_mention_policy` was not enforced for topic mentions.
+                  - allOf:
+                      - $ref: "#/components/schemas/InvalidIdempotencyKeyError"
+                      - description: |
+                          An example JSON error response for when the
+                          [`Idempotency-Key`](/api/http-headers#the-idempotency-key-request-header)
+                          header is not a UUID in a supported format.
+
+                          **Changes**: New in Zulip 14.0 (feature level 529).
+        "409":
+          description: Conflict.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/IdempotencyKeyInUseError"
+                  - description: |
+                      An example JSON error response for when another request with the same
+                      [`Idempotency-Key`](/api/http-headers#concurrent-requests) header is
+                      still being processed.
+
+                      **Changes**: New in Zulip 14.0 (feature level 529).
   /messages/{message_id}/history:
     get:
       operationId: get-message-history
@@ -9992,8 +10110,32 @@ paths:
               properties:
                 content:
                   $ref: "#/components/schemas/RequiredContent"
+                populate_url_embed_data:
+                  type: boolean
+                  default: false
+                  example: true
+                  description: |
+                    Whether the server should populate
+                    [URL embed data](/help/image-video-and-website-previews)
+                    for the links in `content`: data the server already has is
+                    included in `rendered`, and the rest is fetched
+                    asynchronously. If that changes the rendered content, it is
+                    delivered to the requesting user via a
+                    [`url_embed_data` event](/api/get-events#url_embed_data), so
+                    that a client displaying the rendered content can live-update
+                    it. See the event's documentation for when it is not sent.
+
+                    Only links that would get URL embeds if `content` were sent
+                    as a message are populated. For example, links to websites
+                    are not populated for bots, or if the organization has
+                    disabled website previews.
+
+                    **Changes**: New in Zulip 13.0 (feature level 513).
               required:
                 - content
+            encoding:
+              populate_url_embed_data:
+                contentType: application/json
       responses:
         "200":
           description: Success.
@@ -11514,6 +11656,14 @@ paths:
         [Reactivates a
         user](https://zulip.com/help/deactivate-or-reactivate-a-user)
         given their user ID.
+
+        If the user is a bot whose owner is deactivated, the acting user
+        becomes the bot's owner, and the bot's API key is regenerated.
+
+        **Changes**: Starting with Zulip 13.0 (feature level 516),
+        the bot's API key is regenerated when reactivating a bot changes
+        its owner. This change was also backported to the Zulip 12.x
+        series, at feature level 501.
       parameters:
         - $ref: "#/components/parameters/UserId"
       responses:
@@ -11991,17 +12141,34 @@ paths:
                           The time when the user joined. For users imported from other
                           applications and users created via the API, this is set to the
                           account creation time until the user logs in for the first time,
-                          after which it is updated to that login time.
+                          after which it is updated to that login time. Users imported from
+                          another Zulip server keep the value from that server if the export
+                          records that they had used Zulip there; otherwise, it is updated
+                          when they first log in to this server.
 
-                          For imported users, clients can use the `is_imported_stub` flag
-                          to determine how to display this field: when `is_imported_stub`
-                          is `true`, the user has not yet logged in and this value is the
-                          account creation time during import; when `is_imported_stub` is
-                          `false`, this value reflects when the user first logged in.
+                          If an imported user or a user created via the API first logged in to
+                          this server before it was upgraded to Zulip 14.0, this is the time of
+                          their first web/desktop app login if that happened between the
+                          upgrades to Zulip 12.0 (feature level 475) and 14.0, and otherwise
+                          the value from before their first login.
 
-                          **Changes**: Starting with Zulip 12.0 (feature level 475),
-                          this field is updated when an imported stub user or a user created
-                          via the API logs in for the first time.
+                          For users imported from other applications, clients can use the
+                          `is_imported_stub` flag to determine how to display this field:
+                          when `is_imported_stub` is `true`, the user has not yet logged in
+                          and this value is the account creation time during import; when
+                          `is_imported_stub` is `false`, this value reflects when the user
+                          first logged in, except for users who first logged in to this server
+                          before it was upgraded to Zulip 14.0, and for users imported before
+                          Zulip 12.0 (feature level 433).
+
+                          **Changes**: Before Zulip 14.0, this field was updated only when the
+                          user first logged in to the web/desktop app, even if they had already
+                          used Zulip through a mobile app or the API, or on the Zulip server
+                          they were imported from.
+
+                          Before Zulip 12.0 (feature level 475), this field was not updated
+                          when an imported stub user or a user created via the API logged in
+                          for the first time.
 
                           New in Zulip 3.0 (feature level 10).
                         example: "2019-10-20T07:50:53.728864+00:00"
@@ -12038,7 +12205,16 @@ paths:
                           accounts when the user starts using Zulip, preserving that imported
                           user's message history.
 
-                          **Changes**: New in Zulip 12.0 (feature level 433).
+                          Users imported from another Zulip server keep the value of this
+                          field from that server. Users imported before Zulip 12.0
+                          (feature level 433) always have this field set to `false`, so it
+                          does not indicate whether they have logged in.
+
+                          **Changes**: Before Zulip 14.0, this field could remain `true` after
+                          the user had started using Zulip, for example, if they had logged in
+                          only through a mobile app or the API.
+
+                          New in Zulip 12.0 (feature level 433).
                         example: false
                       profile_data:
                         $ref: "#/components/schemas/ProfileData"
@@ -13079,6 +13255,7 @@ paths:
                               "invite_only": false,
                               "name": "Denmark",
                               "pin_to_top": false,
+                              "web_left_sidebar_topics_order": 0,
                               "push_notifications": false,
                               "stream_id": 1,
                               "subscribers": [7, 10, 11, 12, 14],
@@ -13094,6 +13271,7 @@ paths:
                               "invite_only": false,
                               "name": "Scotland",
                               "pin_to_top": false,
+                              "web_left_sidebar_topics_order": 0,
                               "push_notifications": false,
                               "stream_id": 3,
                               "subscribers": [7, 11, 12, 14],
@@ -13485,8 +13663,18 @@ paths:
           by the [`can_remove_subscribers_group`][can-remove-parameter]
           for the channel.
 
-        **Changes**: Before Zulip 10.0 (feature level 362),
-        subscriptions in archived channels could not be modified.
+        When other users are removed from a channel, they may receive
+        a direct message notifying them that they were unsubscribed by
+        the current user; see
+        [`send_messages_to_removed_subscribers`][send-notifications-param]
+        below.
+
+        **Changes**: Prior to Zulip 13.0 (feature level 515), the
+        server never sent direct messages to users who were unsubscribed
+        from one or more channels by the current user.
+
+        Before Zulip 10.0 (feature level 362), subscriptions in archived
+        channels could not be modified.
 
         Before Zulip 8.0 (feature level 208), if a user specified by
         the [`principals`][principals-param] parameter was a
@@ -13509,6 +13697,7 @@ paths:
 
         [principals-param]: /api/unsubscribe#parameter-principals
         [can-remove-parameter]: /api/subscribe#parameter-can_remove_subscribers_group
+        [send-notifications-param]: /api/unsubscribe#parameter-send_messages_to_removed_subscribers
       x-curl-examples-parameters:
         oneOf:
           - type: include
@@ -13541,12 +13730,29 @@ paths:
                   example: ["Verona", "Denmark"]
                 principals:
                   $ref: "#/components/schemas/Principals"
+                send_messages_to_removed_subscribers:
+                  description: |
+                    Whether other users unsubscribed via this request should be sent a
+                    direct message, from Notification Bot, notifying them that they
+                    were unsubscribed and by whom.
+
+                    The server will never send direct messages when the total number of
+                    users who were unsubscribed from channels in this request was more
+                    than the value of `max_bulk_subscription_messages`, which is
+                    available in the [`POST /register`](/api/register-queue) response.
+
+                    **Changes**: New in Zulip 13.0 (feature level 515).
+                  type: boolean
+                  default: true
+                  example: true
               required:
                 - subscriptions
             encoding:
               subscriptions:
                 contentType: application/json
               principals:
+                contentType: application/json
+              send_messages_to_removed_subscribers:
                 contentType: application/json
       responses:
         "200":
@@ -13575,8 +13781,22 @@ paths:
                         description: |
                           A list of the names of channels which were unsubscribed from as a result
                           of the query.
+                      messages_sent_to_removed_subscribers:
+                        type: boolean
+                        description: |
+                          Only present if the parameter `send_messages_to_removed_subscribers`
+                          in the request was `true`.
+
+                          Whether Notification Bot DMs were in fact sent to the removed
+                          subscribers as requested by the
+                          `send_messages_to_removed_subscribers` parameter. Clients may
+                          find this value useful to communicate with users about the
+                          effect of this request.
+
+                          **Changes**: New in Zulip 13.0 (feature level 515).
                     example:
                       {
+                        "messages_sent_to_removed_subscribers": true,
                         "msg": "",
                         "not_removed": [],
                         "removed": ["testing-help"],
@@ -15826,6 +16046,22 @@ paths:
 
                     **Changes**: New in Zulip 12.0 (feature level 431).
                   example: true
+                web_left_sidebar_topics_order:
+                  description: |
+                    Whether the web/desktop application's left sidebar lists a
+                    channel's resolved topics after its unresolved ones.
+                    Subscriptions can override this per channel with the
+                    subscription property of the same name.
+
+                    - 1 - All topics in order of recent activity
+                    - 2 - Resolved topics after unresolved topics
+
+                    **Changes**: New in Zulip 14.0 (feature level 525).
+                  type: integer
+                  enum:
+                    - 1
+                    - 2
+                  example: 1
                 web_left_sidebar_show_channel_folders:
                   type: boolean
                   description: |
@@ -16130,6 +16366,14 @@ paths:
                     this behavior was not configurable.
                   type: boolean
                   example: true
+                web_right_click_opens_message_actions_menu:
+                  description: |
+                    Web/desktop app setting for whether right-clicking on a message
+                    opens the message actions menu instead of the browser's context menu.
+
+                    **Changes**: New in Zulip 14.0 (feature level 526).
+                  type: boolean
+                  example: false
             encoding:
               starred_message_counts:
                 contentType: application/json
@@ -16170,6 +16414,8 @@ paths:
               hide_ai_features:
                 contentType: application/json
               web_inbox_show_channel_folders:
+                contentType: application/json
+              web_left_sidebar_topics_order:
                 contentType: application/json
               web_left_sidebar_show_channel_folders:
                 contentType: application/json
@@ -16238,6 +16484,8 @@ paths:
               email_address_visibility:
                 contentType: application/json
               web_navigate_to_sent_message:
+                contentType: application/json
+              web_right_click_opens_message_actions_menu:
                 contentType: application/json
       responses:
         "200":
@@ -20001,6 +20249,18 @@ paths:
                               are displayed in the web/desktop application's Inbox view.
 
                               **Changes**: New in Zulip 12.0 (feature level 431).
+                          web_left_sidebar_topics_order:
+                            type: integer
+                            description: |
+                              Whether the web/desktop application's left sidebar lists a
+                              channel's resolved topics after its unresolved ones.
+                              Subscriptions can override this per channel with the
+                              subscription property of the same name.
+
+                              - 1 - All topics in order of recent activity
+                              - 2 - Resolved topics after unresolved topics
+
+                              **Changes**: New in Zulip 14.0 (feature level 525).
                           web_left_sidebar_show_channel_folders:
                             type: boolean
                             description: |
@@ -20285,6 +20545,13 @@ paths:
 
                               **Changes**: New in Zulip 9.0 (feature level 268). Previously,
                               this behavior was not configurable.
+                          web_right_click_opens_message_actions_menu:
+                            type: boolean
+                            description: |
+                              Web/desktop app setting for whether right-clicking on a message
+                              opens the message actions menu instead of the browser's context menu.
+
+                              **Changes**: New in Zulip 14.0 (feature level 526).
                       user_topics:
                         type: array
                         description: |
@@ -20355,6 +20622,17 @@ paths:
                           Webex call.
 
                           **Changes**: New in Zulip 12.0 (feature level 493).
+                      has_google_meet_token:
+                        type: boolean
+                        description: |
+                          Present if `video_calls` is present in `fetch_event_types`.
+
+                          A boolean that denotes whether the user has completed the OAuth flow for
+                          the [Google Meet integration](/help/configure-call-provider). Clients need
+                          to know whether initiating Google Meet OAuth flow is required before
+                          creating a Google Meet call.
+
+                          **Changes**: New in Zulip 13.0 (feature level 514).
                       giphy_api_key:
                         type: string
                         description: |
@@ -21184,11 +21462,19 @@ paths:
                           - 6 = Constructor Groups
                           - 7 = Nextcloud Talk
                           - 8 = Webex (User OAuth integration)
+                          - 9 = Google Meet (User OAuth integration)
 
                           Note that only one of the [Zoom integrations][zoom-video-calls] can
                           be configured on a Zulip server.
 
-                          **Changes**: In Zulip 12.0 (feature level 493), added the
+                          Only the configured video call provider will successfully create calls
+                          even if other [call integrations][video-calls-production] are configured
+                          on the server.
+
+                          **Changes**: In Zulip 13.0 (feature level 514), added the
+                          Google Meet option.
+
+                          In Zulip 12.0 (feature level 493), added the
                           Webex OAuth option.
 
                           In Zulip 12.0 (feature level 465), added the
@@ -21204,6 +21490,7 @@ paths:
                           to disable video call UI.
 
                           [zoom-video-calls]: https://zulip.readthedocs.io/en/latest/production/video-calls.html#zoom
+                          [video-calls-production]: https://zulip.readthedocs.io/en/latest/production/video-calls.html
                       realm_jitsi_server_url:
                         type: string
                         nullable: true
@@ -22035,6 +22322,19 @@ paths:
                           since the last request.
 
                           **Changes**: New in Zulip 6.0 (feature level 140).
+                      server_google_meet_app_internal:
+                        type: boolean
+                        description: |
+                          Present if `realm` is present in `fetch_event_types`.
+
+                          Whether a configured Google Meet video call integration should be
+                          considered to have an internal, workspace-restricted audience.
+
+                          Clients should use this to warn users that the video call feature
+                          is restricted to a particular Google Workspace before starting the
+                          Google OAuth flow for the Google Meet video call integration.
+
+                          **Changes**: New in Zulip 13.0 (feature level 514).
                       server_jitsi_server_url:
                         type: string
                         nullable: true
@@ -22410,6 +22710,18 @@ paths:
                               are displayed in the web/desktop application's Inbox view.
 
                               **Changes**: New in Zulip 12.0 (feature level 431).
+                          web_left_sidebar_topics_order:
+                            type: integer
+                            description: |
+                              Whether the web/desktop application's left sidebar lists a
+                              channel's resolved topics after its unresolved ones.
+                              Subscriptions can override this per channel with the
+                              subscription property of the same name.
+
+                              - 1 - All topics in order of recent activity
+                              - 2 - Resolved topics after unresolved topics
+
+                              **Changes**: New in Zulip 14.0 (feature level 525).
                           web_left_sidebar_show_channel_folders:
                             type: boolean
                             description: |
@@ -22685,6 +22997,13 @@ paths:
 
                               **Changes**: New in Zulip 9.0 (feature level 268). Previously,
                               this behavior was not configurable.
+                          web_right_click_opens_message_actions_menu:
+                            type: boolean
+                            description: |
+                              Web/desktop app setting for whether right-clicking on a message
+                              opens the message actions menu instead of the browser's context menu.
+
+                              **Changes**: New in Zulip 14.0 (feature level 526).
                       realm_users:
                         type: array
                         description: |
@@ -22994,13 +23313,21 @@ paths:
                               Configuration for group level group permission settings.
                             additionalProperties:
                               $ref: "#/components/schemas/GroupPermissionSetting"
-                      max_bulk_new_subscription_messages:
+                      max_bulk_subscription_messages:
                         description: |
-                          Maximum number of new subscribers for which the server will
-                          respect the `send_new_subscription_messages` parameter when
-                          [adding subscribers to a channel](/api/subscribe#parameter-send_new_subscription_messages).
+                          The maximum number of affected users for which the server will respect the
+                          [`send_new_subscription_messages` parameter][new-subs], when subscribing
+                          users to a channel, and the [`send_messages_to_removed_subscribers`
+                          parameter][removed-subs], when unsubscribing users from a channel.
 
-                          **Changes**: New in Zulip 11.0 (feature level 397).
+                          **Changes**: Prior to Zulip 13.0 (feature level 515), this field
+                          was named `max_bulk_new_subscription_messages` as it only applied when
+                          subscribing users to a channel.
+
+                          New in Zulip 11.0 (feature level 397).
+
+                          [new-subs]: /api/subscribe#parameter-send_new_subscription_messages
+                          [removed-subs]: /api/unsubscribe#parameter-send_messages_to_removed_subscribers
                         type: number
                         example: 100
                     example:
@@ -23780,6 +24107,22 @@ paths:
                     are displayed in the web/desktop application's Inbox view.
 
                     **Changes**: New in Zulip 12.0 (feature level 431).
+                web_left_sidebar_topics_order:
+                  description: |
+                    Whether the web/desktop application's left sidebar lists a
+                    channel's resolved topics after its unresolved ones.
+                    Subscriptions can override this per channel with the
+                    subscription property of the same name.
+
+                    - 1 - All topics in order of recent activity
+                    - 2 - Resolved topics after unresolved topics
+
+                    **Changes**: New in Zulip 14.0 (feature level 525).
+                  type: integer
+                  enum:
+                    - 1
+                    - 2
+                  example: 1
                 web_left_sidebar_show_channel_folders:
                   type: boolean
                   description: |
@@ -24169,6 +24512,14 @@ paths:
                     this behavior was not configurable.
                   type: boolean
                   example: true
+                web_right_click_opens_message_actions_menu:
+                  description: |
+                    Web/desktop app setting for whether right-clicking on a message
+                    opens the message actions menu instead of the browser's context menu.
+
+                    **Changes**: New in Zulip 14.0 (feature level 526).
+                  type: boolean
+                  example: false
             encoding:
               target_users:
                 contentType: application/json
@@ -24213,6 +24564,8 @@ paths:
               hide_ai_features:
                 contentType: application/json
               web_inbox_show_channel_folders:
+                contentType: application/json
+              web_left_sidebar_topics_order:
                 contentType: application/json
               web_left_sidebar_show_channel_folders:
                 contentType: application/json
@@ -24285,6 +24638,8 @@ paths:
               email_address_visibility:
                 contentType: application/json
               web_navigate_to_sent_message:
+                contentType: application/json
+              web_right_click_opens_message_actions_menu:
                 contentType: application/json
       responses:
         "200":
@@ -25590,7 +25945,7 @@ paths:
             The target message's ID.
           schema:
             type: integer
-          example: 47
+          example: 48
           required: true
       requestBody:
         required: true
@@ -27413,7 +27768,14 @@ paths:
 
         The acting user will be given the moderator role on the call.
 
-        **Changes**: Prior to Zulip 10.0 (feature level 337), every
+        Returns an error if BigBlueButton isn't the organization's
+        [configured call provider](/help/configure-call-provider).
+
+        **Changes**: Prior to Zulip 14.0 (feature level 528),
+        this endpoint did not verify that the organization had
+        configured BigBlueButton as its video call provider.
+
+        Prior to Zulip 10.0 (feature level 337), every
         user was given the moderator role on BigBlueButton calls, via
         encoding a moderator password in the generated URLs.
       parameters:
@@ -27472,7 +27834,14 @@ paths:
         [Nextcloud Talk](/integrations/nextcloud-talk) to be configured on the
         Zulip server.
 
-        **Changes**: New in Zulip 12.0 (feature level 465).
+        Returns an error if Nextcloud Talk isn't the organization's
+        [configured call provider](/help/configure-call-provider).
+
+        **Changes**: Prior to Zulip 14.0 (feature level 528),
+        this endpoint did not verify that the organization had
+        configured Nextcloud Talk as its video call provider.
+
+        New in Zulip 12.0 (feature level 465).
       requestBody:
         required: true
         content:
@@ -27529,7 +27898,14 @@ paths:
         response](/api/register-queue), as well as the [`has_webex_token`
         event type](/api/get-events#has_webex_token).
 
-        **Changes**: New in Zulip 12.0 (feature level 493).
+        Returns an error if Webex isn't the organization's
+        [configured call provider](/help/configure-call-provider).
+
+        **Changes**: Prior to Zulip 14.0 (feature level 528),
+        this endpoint did not verify that the organization had
+        configured Webex as its video call provider.
+
+        New in Zulip 12.0 (feature level 493).
       responses:
         "200":
           description: Success.
@@ -27554,6 +27930,55 @@ paths:
                         "result": "success",
                         "url": "https://xxkk-7xpz.webex.com/xxkk-7xpz/j.php?MTID=mebb3ba1f366f683bcaec9d32773ce034",
                       }
+  /calls/google_meet/create:
+    post:
+      tags: ["channels"]
+      operationId: create-google-meet-video-call
+      summary: Create Google Meet video call
+      description: |
+        Create a video call URL for a Google Meet video call.
+
+        Requires the [Google Meet integration](/integrations/google-meet) to be
+        configured on the Zulip server.
+
+        Clients should confirm that the user has completed the OAuth process
+        with Google and has a Google Meet token before attempting to create a
+        video call URL. See the `has_google_meet_token` field in the [`POST
+        /register` response](/api/register-queue), as well as the
+        [`has_google_meet_token` event type](/api/get-events#has_google_meet_token).
+
+        Returns an error if Google Meet isn't the organization's
+        [configured call provider](/help/configure-call-provider).
+
+        **Changes**: Prior to Zulip 14.0 (feature level 528),
+        this endpoint did not verify that the organization had
+        configured Google Meet as its video call provider.
+
+        New in Zulip 13.0 (feature level 514).
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/JsonSuccessBase"
+                  - additionalProperties: false
+                    properties:
+                      result: {}
+                      msg: {}
+                      ignored_parameters_unsupported: {}
+                      url:
+                        description: |
+                          The URL for the Google Meet video call.
+                        type: string
+                        example: "https://meet.google.com/abc-mnop-xyz"
+                    example:
+                      {
+                        "msg": "",
+                        "result": "success",
+                        "url": "https://meet.google.com/abc-mnop-xyz",
+                      }
   /calls/constructorgroups/create:
     post:
       tags: ["channels"]
@@ -27564,7 +27989,14 @@ paths:
         Requires [Constructor Groups](/integrations/constructor-groups)
         to be configured on the Zulip server.
 
-        **Changes**: New in Zulip 12.0 (feature level 460).
+        Returns an error if Constructor Groups isn't the organization's
+        [configured call provider](/help/configure-call-provider).
+
+        **Changes**: Prior to Zulip 14.0 (feature level 528),
+        this endpoint did not verify that the organization had
+        configured Constructor Groups as its video call provider.
+
+        New in Zulip 12.0 (feature level 460).
       responses:
         "200":
           description: Success.
@@ -29023,6 +29455,23 @@ components:
             **Changes**: Prior to Zulip 2.1.0, this feature was
             represented by the more confusingly named `in_home_view` (with the
             opposite value, `in_home_view=!is_muted`).
+        web_left_sidebar_topics_order:
+          type: integer
+          enum:
+            - 0
+            - 1
+            - 2
+          description: |
+            Whether the web/desktop application's left sidebar lists the
+            channel's resolved topics after its unresolved ones.
+
+            - 0 - The value of this setting should be inherited from the
+              user-level default setting, `web_left_sidebar_topics_order`,
+              for this channel.
+            - 1 - All topics in order of recent activity
+            - 2 - Resolved topics after unresolved topics
+
+            **Changes**: New in Zulip 14.0 (feature level 525).
         in_home_view:
           type: boolean
           deprecated: true
@@ -30231,17 +30680,34 @@ components:
             The time when the user joined. For users imported from other
             applications and users created via the API, this is set to the
             account creation time until the user logs in for the first time,
-            after which it is updated to that login time.
+            after which it is updated to that login time. Users imported from
+            another Zulip server keep the value from that server if the export
+            records that they had used Zulip there; otherwise, it is updated
+            when they first log in to this server.
 
-            For imported users, clients can use the `is_imported_stub` flag
-            to determine how to display this field: when `is_imported_stub`
-            is `true`, the user has not yet logged in and this value is the
-            account creation time during import; when `is_imported_stub` is
-            `false`, this value reflects when the user first logged in.
+            If an imported user or a user created via the API first logged in to
+            this server before it was upgraded to Zulip 14.0, this is the time of
+            their first web/desktop app login if that happened between the
+            upgrades to Zulip 12.0 (feature level 475) and 14.0, and otherwise
+            the value from before their first login.
 
-            **Changes**: Starting with Zulip 12.0 (feature level 475),
-            this field is updated when an imported stub user or a user created
-            via the API logs in for the first time.
+            For users imported from other applications, clients can use the
+            `is_imported_stub` flag to determine how to display this field:
+            when `is_imported_stub` is `true`, the user has not yet logged in
+            and this value is the account creation time during import; when
+            `is_imported_stub` is `false`, this value reflects when the user
+            first logged in, except for users who first logged in to this server
+            before it was upgraded to Zulip 14.0, and for users imported before
+            Zulip 12.0 (feature level 433).
+
+            **Changes**: Before Zulip 14.0, this field was updated only when the
+            user first logged in to the web/desktop app, even if they had already
+            used Zulip through a mobile app or the API, or on the Zulip server
+            they were imported from.
+
+            Before Zulip 12.0 (feature level 475), this field was not updated
+            when an imported stub user or a user created via the API logged in
+            for the first time.
         is_active:
           type: boolean
           description: |
@@ -30345,7 +30811,16 @@ components:
             accounts when the user starts using Zulip, preserving that imported
             user's message history.
 
-            **Changes**: New in Zulip 12.0 (feature level 433).
+            Users imported from another Zulip server keep the value of this
+            field from that server. Users imported before Zulip 12.0
+            (feature level 433) always have this field set to `false`, so it
+            does not indicate whether they have logged in.
+
+            **Changes**: Before Zulip 14.0, this field could remain `true` after
+            the user had started using Zulip, for example, if they had logged in
+            only through a mobile app or the API.
+
+            New in Zulip 12.0 (feature level 433).
           example: false
         is_deleted:
           type: boolean
@@ -30969,6 +31444,35 @@ components:
             A typical failed JSON response for when there is a push notification
             configuration issue on the server, such as invalid credentials,
             an expired plan, or an unregistered organization. Admin action is required.
+    InvalidIdempotencyKeyError:
+      allOf:
+        - $ref: "#/components/schemas/CodedErrorBase"
+        - additionalProperties: false
+          properties:
+            result: {}
+            msg: {}
+            code: {}
+            idempotency_key:
+              type: string
+              description: |
+                The value of the `Idempotency-Key` header, which is not a UUID in a
+                supported format.
+          example:
+            {
+              "code": "INVALID_IDEMPOTENCY_KEY",
+              "msg": "Invalid UUID in Idempotency-Key header: 'not-a-uuid'",
+              "result": "error",
+              "idempotency_key": "not-a-uuid",
+            }
+    IdempotencyKeyInUseError:
+      allOf:
+        - $ref: "#/components/schemas/CodedError"
+        - example:
+            {
+              "code": "IDEMPOTENCY_KEY_IN_USE",
+              "msg": "A request with this Idempotency-Key is already in progress",
+              "result": "error",
+            }
     Event_types:
       description: |
         A JSON-encoded array indicating which types of events you're interested
@@ -31216,7 +31720,7 @@ components:
 
         The server will never send direct messages when the total number of users
         who were subscribed to channels in this request was more than the value
-        of `max_bulk_new_subscription_messages`, which is available in the [`POST
+        of `max_bulk_subscription_messages`, which is available in the [`POST
         /register`](/api/register-queue) response.
 
         **Changes**: Before Zulip 11.0 (feature level 397), new subscribers
@@ -31491,6 +31995,7 @@ components:
         - push_notifications
         - email_notifications
         - wildcard_mentions_notify
+        - web_left_sidebar_topics_order
       description: |
         One of the channel properties described below:
 
@@ -31524,12 +32029,23 @@ components:
 
         - `"wildcard_mentions_notify"`: Whether wildcard mentions trigger
           notifications as though they were personal mentions in this channel.
+
+        - `"web_left_sidebar_topics_order"`: Whether the web/desktop
+          application's left sidebar lists the channel's resolved topics
+          after its unresolved ones: 0 to follow the user's
+          `web_left_sidebar_topics_order` setting, 1 for all topics in
+          order of recent activity, 2 for resolved topics after unresolved
+          topics.<br>
+          **Changes**: New in Zulip 14.0 (feature level 525).
       example: "pin_to_top"
     SubscriptionPropertyValue:
       oneOf:
         - type: boolean
           description: |
             The new boolean value for the specified property.
+        - type: integer
+          description: |
+            The new integer value for the specified property.
         - type: string
           description: |
             The hex value of the user's display color for the channel.
@@ -31538,8 +32054,11 @@ components:
 
         If the property is `"color"`, then `value` is a string
         representing the hex value of the user's display
-        color for the channel. For all other above properties,
-        `value` is a boolean.
+        color for the channel. If the property is
+        `"web_left_sidebar_topics_order"`, then `value` is an integer.
+        For all other above properties, `value` is a boolean.
+
+        **Changes**: Integer values are new in Zulip 14.0 (feature level 525).
       example: "true"
 
   ###################

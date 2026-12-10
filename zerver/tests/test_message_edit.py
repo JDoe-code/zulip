@@ -7,7 +7,9 @@ import orjson
 import time_machine
 from django.utils.timezone import now as timezone_now
 
+from zerver.actions.create_user import do_activate_mirror_dummy_user
 from zerver.actions.message_edit import get_mentions_for_message_updates
+from zerver.actions.muted_users import do_mute_user
 from zerver.actions.realm_settings import (
     do_change_realm_permission_group_setting,
     do_change_realm_plan_type,
@@ -17,6 +19,7 @@ from zerver.actions.streams import do_change_stream_group_based_setting, do_deac
 from zerver.actions.user_groups import add_subgroups_to_user_group, check_add_user_group
 from zerver.actions.user_settings import do_change_user_setting
 from zerver.actions.user_topics import do_set_user_topic_visibility_policy
+from zerver.actions.users import do_deactivate_user
 from zerver.lib import utils
 from zerver.lib.message import messages_for_ids, visible_edit_history_for_message
 from zerver.lib.message_cache import MessageDict
@@ -53,7 +56,7 @@ class EditMessageTest(ZulipTestCase):
         We assume our caller just edited a message.
 
         Next, we will make sure we can fetch the message correctly.
-        Stream message edits invalidate the cache (rather than eagerly
+        Message edits invalidate the cache (rather than eagerly
         rebuilding it), so the first access triggers a lazy rebuild
         from the database.  We verify the rebuild populates the cache
         by checking that a second fetch needs no message-table query.
@@ -805,6 +808,42 @@ class EditMessageTest(ZulipTestCase):
             ),
         )
 
+    def test_edit_history_prepended_in_database(self) -> None:
+        hamlet = self.example_user("hamlet")
+        self.login_user(hamlet)
+        for recipient in ["dm", "stream"]:
+            if recipient == "dm":
+                msg_id = self.send_personal_message(
+                    hamlet, self.example_user("cordelia"), "first version"
+                )
+            else:
+                msg_id = self.send_stream_message(hamlet, "Denmark", "first version")
+            for content in ["second version", "third version"]:
+                with queries_captured() as queries:
+                    result = self.client_patch(f"/json/messages/{msg_id}", {"content": content})
+                self.assert_json_success(result)
+
+            # Only the new edit history event, and not the existing
+            # edit history, is sent to the database.
+            update_sqls = [q.sql for q in queries if q.sql.startswith('UPDATE "zerver_message"')]
+            self.assert_length(update_sqls, 1)
+            self.assertIn("second version", update_sqls[0])
+            self.assertNotIn("first version", update_sqls[0])
+
+            # Nor is the existing edit history fetched from the
+            # database.
+            for query in queries:
+                if query.sql.startswith("SELECT"):
+                    self.assertNotIn('"zerver_message"."edit_history"', query.sql)
+
+            message = Message.objects.get(id=msg_id)
+            self.assertEqual(message.content, "third version")
+            edit_history = orjson.loads(assert_is_not_none(message.edit_history))
+            self.assertEqual(
+                [event["prev_content"] for event in edit_history],
+                ["second version", "first version"],
+            )
+
     def test_edit_history_unedited(self) -> None:
         self.login("hamlet")
 
@@ -835,6 +874,17 @@ class EditMessageTest(ZulipTestCase):
 
         mention_user_ids = get_mentions_for_message_updates(message)
         self.assertEqual(mention_user_ids, {cordelia.id})
+
+        self.soft_deactivate_user(cordelia)
+        mention_user_ids = get_mentions_for_message_updates(message)
+        self.assertEqual(mention_user_ids, {cordelia.id})
+
+        msg_id = self.send_stream_message(hamlet, "Denmark", content="no mention")
+        message = Message.objects.get(id=msg_id)
+
+        with self.assert_database_query_count(1):
+            mention_user_ids = get_mentions_for_message_updates(message)
+        self.assertEqual(mention_user_ids, set())
 
     def test_edit_and_moved_timestamps(self) -> None:
         self.login("hamlet")
@@ -1750,16 +1800,115 @@ class EditMessageTest(ZulipTestCase):
         called = False
         for call_args in mock_send_event.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
-            if arg_event["type"] == "update_message":
-                self.assertEqual(arg_event["type"], "update_message")
+            if arg_event.type == "update_message":
+                self.assertEqual(arg_event.type, "update_message")
                 self.assertEqual(
-                    arg_event["topic_wildcard_mention_in_followed_topic_user_ids"], [hamlet.id]
+                    arg_event.topic_wildcard_mention_in_followed_topic_user_ids, [hamlet.id]
                 )
                 self.assertEqual(
                     sorted(arg_notified_users, key=itemgetter("id")), users_to_be_notified
                 )
                 called = True
         self.assertTrue(called)
+
+    def test_edit_flags_soft_deactivated_users_without_usermessage(self) -> None:
+        hamlet = self.example_user("hamlet")
+        cordelia = self.example_user("cordelia")
+        othello = self.example_user("othello")
+        self.make_stream("Macbeth")
+        for user in [hamlet, cordelia, othello]:
+            self.subscribe(user, "Macbeth")
+        self.soft_deactivate_user(cordelia)
+        self.soft_deactivate_user(othello)
+
+        message_id = self.send_stream_message(hamlet, "Macbeth", "no mention")
+
+        def get_flags(user: UserProfile) -> list[str] | None:
+            user_message = UserMessage.objects.filter(
+                user_profile=user, message_id=message_id
+            ).first()
+            if user_message is None:
+                return None
+            return user_message.flags_list()
+
+        self.assertIsNone(get_flags(cordelia))
+        self.assertIsNone(get_flags(othello))
+
+        do_mute_user(cordelia, hamlet)
+        self.login_user(hamlet)
+        result = self.client_patch(
+            f"/json/messages/{message_id}", {"content": "@**Cordelia, Lear's daughter**"}
+        )
+        self.assert_json_success(result)
+        self.assertEqual(get_flags(cordelia), ["read", "mentioned"])
+        self.assertIsNone(get_flags(othello))
+
+        result = self.client_patch(f"/json/messages/{message_id}", {"content": "@**all**"})
+        self.assert_json_success(result)
+        self.assertEqual(get_flags(cordelia), ["read", "stream_wildcard_mentioned"])
+        self.assertEqual(get_flags(othello), ["stream_wildcard_mentioned"])
+
+    def test_edit_flags_soft_deactivated_users_resubscribed_since(self) -> None:
+        hamlet = self.example_user("hamlet")
+        cordelia = self.example_user("cordelia")
+        self.make_stream("Macbeth", invite_only=True, history_public_to_subscribers=False)
+        self.subscribe(hamlet, "Macbeth")
+        self.subscribe(cordelia, "Macbeth")
+        self.soft_deactivate_user(cordelia)
+        message_id = self.send_stream_message(hamlet, "Macbeth", "no mention")
+
+        self.unsubscribe(cordelia, "Macbeth")
+        self.subscribe(cordelia, "Macbeth")
+
+        self.login_user(hamlet)
+        result = self.client_patch(
+            f"/json/messages/{message_id}", {"content": "@**Cordelia, Lear's daughter**"}
+        )
+        self.assert_json_success(result)
+        user_message = UserMessage.objects.get(user_profile=cordelia, message_id=message_id)
+        self.assertEqual(user_message.flags_list(), ["mentioned"])
+
+    def test_edit_does_not_flag_soft_deactivated_users_subscribed_later(self) -> None:
+        hamlet = self.example_user("hamlet")
+        cordelia = self.example_user("cordelia")
+        self.make_stream("Macbeth", invite_only=True, history_public_to_subscribers=False)
+        self.subscribe(hamlet, "Macbeth")
+        message_id = self.send_stream_message(hamlet, "Macbeth", "no mention")
+
+        self.soft_deactivate_user(cordelia)
+        self.subscribe(cordelia, "Macbeth")
+
+        self.login_user(hamlet)
+        result = self.client_patch(
+            f"/json/messages/{message_id}", {"content": "@**Cordelia, Lear's daughter**"}
+        )
+        self.assert_json_success(result)
+        self.assertFalse(
+            UserMessage.objects.filter(user_profile=cordelia, message_id=message_id).exists()
+        )
+
+    def test_edit_direct_message_to_former_mirror_dummy(self) -> None:
+        """Mirror dummies don't get a UserMessage row for direct messages
+        sent to them, and activating the account doesn't add one. So
+        editing such a message must not add one either."""
+        hamlet = self.example_user("hamlet")
+        othello = self.example_user("othello")
+        do_deactivate_user(othello, acting_user=None)
+        othello.is_mirror_dummy = True
+        othello.save(update_fields=["is_mirror_dummy"])
+        message_id = self.send_personal_message(hamlet, othello, "no mention")
+
+        do_activate_mirror_dummy_user(othello, acting_user=None)
+        self.soft_deactivate_user(othello)
+
+        self.login_user(hamlet)
+        result = self.client_patch(
+            f"/json/messages/{message_id}", {"content": "@**Othello, the Moor of Venice**"}
+        )
+        self.assert_json_success(result)
+        self.assertFalse(
+            UserMessage.objects.filter(user_profile=othello, message_id=message_id).exists()
+        )
 
     @mock.patch("zerver.actions.message_edit.send_event_on_commit")
     def test_stream_wildcard_mention_in_followed_topic(
@@ -1808,10 +1957,10 @@ class EditMessageTest(ZulipTestCase):
         called = False
         for call_args in mock_send_event.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
-            if arg_event["type"] == "update_message":
-                self.assertEqual(arg_event["type"], "update_message")
+            if arg_event.type == "update_message":
+                self.assertEqual(arg_event.type, "update_message")
                 self.assertEqual(
-                    arg_event["stream_wildcard_mention_in_followed_topic_user_ids"], [hamlet.id]
+                    arg_event.stream_wildcard_mention_in_followed_topic_user_ids, [hamlet.id]
                 )
                 self.assertEqual(
                     sorted(arg_notified_users, key=itemgetter("id")), users_to_be_notified
@@ -1863,9 +2012,9 @@ class EditMessageTest(ZulipTestCase):
         called = False
         for call_args in mock_send_event.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
-            if arg_event["type"] == "update_message":
-                self.assertEqual(arg_event["type"], "update_message")
-                self.assertEqual(arg_event["topic_wildcard_mention_user_ids"], [hamlet.id])
+            if arg_event.type == "update_message":
+                self.assertEqual(arg_event.type, "update_message")
+                self.assertEqual(arg_event.topic_wildcard_mention_user_ids, [hamlet.id])
                 self.assertEqual(
                     sorted(arg_notified_users, key=itemgetter("id")), users_to_be_notified
                 )
@@ -1924,9 +2073,9 @@ class EditMessageTest(ZulipTestCase):
         called = False
         for call_args in mock_send_event.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
-            if arg_event["type"] == "update_message":
-                self.assertEqual(arg_event["type"], "update_message")
-                self.assertEqual(arg_event["stream_wildcard_mention_user_ids"], [])
+            if arg_event.type == "update_message":
+                self.assertEqual(arg_event.type, "update_message")
+                self.assertEqual(arg_event.stream_wildcard_mention_user_ids, [])
                 self.assertEqual(
                     sorted(arg_notified_users, key=itemgetter("id")), users_to_be_notified
                 )
@@ -2049,10 +2198,10 @@ class EditMessageTest(ZulipTestCase):
         called = False
         for call_args in mock_send_event.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
-            if arg_event["type"] == "update_message":
-                self.assertEqual(arg_event["type"], "update_message")
+            if arg_event.type == "update_message":
+                self.assertEqual(arg_event.type, "update_message")
                 self.assertEqual(
-                    arg_event["stream_wildcard_mention_user_ids"], [cordelia.id, hamlet.id]
+                    arg_event.stream_wildcard_mention_user_ids, [cordelia.id, hamlet.id]
                 )
                 self.assertEqual(
                     sorted(arg_notified_users, key=itemgetter("id")), users_to_be_notified
@@ -2112,9 +2261,9 @@ class EditMessageTest(ZulipTestCase):
         called = False
         for call_args in mock_send_event.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
-            if arg_event["type"] == "update_message":
-                self.assertEqual(arg_event["type"], "update_message")
-                self.assertEqual(arg_event["stream_wildcard_mention_user_ids"], [])
+            if arg_event.type == "update_message":
+                self.assertEqual(arg_event.type, "update_message")
+                self.assertEqual(arg_event.stream_wildcard_mention_user_ids, [])
                 self.assertEqual(
                     sorted(arg_notified_users, key=itemgetter("id")), users_to_be_notified
                 )

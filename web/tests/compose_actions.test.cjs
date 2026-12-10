@@ -44,7 +44,7 @@ const everyone = make_user_group({
 });
 user_groups.initialize({realm_user_groups: [nobody, everyone]});
 
-set_global("document", {});
+set_global("document", {hasFocus: () => true});
 
 set_global("requestAnimationFrame", (func) => func());
 
@@ -977,6 +977,28 @@ ${fence}`;
     const {opts: opts_when_message_has_no_selection} = stub.get_args("opts");
     assert.equal(opts_when_message_has_no_selection.trigger, "hotkey");
     assert.equal(opts_when_message_has_no_selection.message_id, 100);
+
+    // When the message edit box was focused last, quoting inserts into
+    // the edit box, but forwarding starts a new message in the compose box.
+    const edit_textarea = $("textarea.message_edit_content")[0];
+    edit_textarea.isConnected = true;
+    compose_state.set_last_focused_compose_type_input(edit_textarea);
+
+    let inserted_into;
+    override(compose_ui, "insert_syntax_and_focus", (_syntax, $textarea) => {
+        inserted_into = $textarea.selector;
+    });
+    let replaced_in;
+    override(compose_ui, "replace_syntax", (_syntax, _replacement, $textarea) => {
+        replaced_in = $textarea.selector;
+    });
+
+    quote_messages({message_id: 100});
+    assert.equal(inserted_into, "textarea.message_edit_content");
+    assert.equal(replaced_in, "textarea.message_edit_content");
+
+    quote_messages({message_id: 100, forward_message: true});
+    assert.equal(replaced_in, "textarea#compose-textarea");
 });
 
 test("focus_in_empty_compose", () => {
@@ -993,6 +1015,64 @@ test("focus_in_empty_compose", () => {
 
     $("textarea#compose-textarea").trigger("blur");
     assert.ok(!compose_state.focus_in_empty_compose());
+});
+
+test("focus_at_start_of_unedited_restored_draft", () => {
+    document.activeElement = {id: "compose-textarea"};
+    compose_state.set_message_type("stream");
+    compose_state.set_is_content_unedited_restored_draft(true);
+    const $textarea = $("textarea#compose-textarea");
+    $textarea.val("hello");
+    $textarea.caret(0);
+    assert.ok(compose_state.focus_at_start_of_unedited_restored_draft());
+
+    compose_state.set_message_type(undefined);
+    assert.ok(!compose_state.focus_at_start_of_unedited_restored_draft());
+
+    compose_state.set_message_type("stream");
+    compose_state.set_is_content_unedited_restored_draft(false);
+    assert.ok(!compose_state.focus_at_start_of_unedited_restored_draft());
+
+    compose_state.set_is_content_unedited_restored_draft(true);
+    document.activeElement = {id: "stream_message_recipient_topic"};
+    assert.ok(!compose_state.focus_at_start_of_unedited_restored_draft());
+
+    document.activeElement = {id: "compose-textarea"};
+    $textarea.caret(3);
+    assert.ok(!compose_state.focus_at_start_of_unedited_restored_draft());
+
+    document.activeElement = undefined;
+    compose_state.set_is_content_unedited_restored_draft(false);
+    compose_state.set_message_type(undefined);
+});
+
+test("focus_at_end_of_unedited_restored_draft", () => {
+    document.activeElement = {id: "compose-textarea"};
+    compose_state.set_message_type("stream");
+    compose_state.set_is_content_unedited_restored_draft(true);
+    const $textarea = $("textarea#compose-textarea");
+    $textarea.val("hello");
+    $textarea.caret(5);
+    assert.ok(compose_state.focus_at_end_of_unedited_restored_draft());
+
+    compose_state.set_message_type(undefined);
+    assert.ok(!compose_state.focus_at_end_of_unedited_restored_draft());
+
+    compose_state.set_message_type("stream");
+    compose_state.set_is_content_unedited_restored_draft(false);
+    assert.ok(!compose_state.focus_at_end_of_unedited_restored_draft());
+
+    compose_state.set_is_content_unedited_restored_draft(true);
+    document.activeElement = {id: "stream_message_recipient_topic"};
+    assert.ok(!compose_state.focus_at_end_of_unedited_restored_draft());
+
+    document.activeElement = {id: "compose-textarea"};
+    $textarea.caret(3);
+    assert.ok(!compose_state.focus_at_end_of_unedited_restored_draft());
+
+    document.activeElement = undefined;
+    compose_state.set_is_content_unedited_restored_draft(false);
+    compose_state.set_message_type(undefined);
 });
 
 test("on_narrow", ({override, override_rewire}) => {

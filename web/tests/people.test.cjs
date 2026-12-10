@@ -19,7 +19,7 @@ const settings_data = mock_esm("../src/settings_data", {
     user_can_access_all_other_users: () => true,
 });
 mock_esm("../src/server_events_state", {
-    has_received_first_events_response: () => true,
+    has_applied_first_events_response: () => true,
 });
 const channel = mock_esm("../src/channel");
 
@@ -977,17 +977,14 @@ run_test("multi_user_methods", () => {
     assert.equal(emp401.user_id, 401);
     assert.equal(emp402.user_id, 402);
 
-    let user_ids = people.slug_to_user_ids("402,401");
-    assert.deepEqual(user_ids, [402, 401]);
-
-    user_ids = people.slug_to_user_ids("402,401-group");
-    assert.deepEqual(user_ids, [402, 401]);
-
     assert.equal(people.user_ids_string_to_slug("401,402"), "401,402-group");
     assert.equal(people.user_ids_string_to_slug("402"), "402-whatever-402");
     assert.equal(people.user_ids_to_slug([401, 402]), "401,402-group");
     assert.equal(people.user_ids_to_slug([402]), "402-whatever-402");
-    assert.equal(people.user_ids_to_slug([]), undefined);
+    // An empty list has no IDs to write.
+    assert.equal(people.user_ids_to_slug([]), "");
+    assert.equal(people.user_ids_to_slug([9999]), "9999");
+    assert.equal(people.user_ids_to_slug([401, 9999]), "401,9999-group");
 });
 
 run_test("user_ids_to_full_names_string", () => {

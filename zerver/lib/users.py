@@ -229,6 +229,23 @@ def check_valid_interface_type(interface_type: int | None) -> None:
         raise JsonableError(_("Invalid interface type"))
 
 
+def check_valid_bot_service_and_config_update(
+    bot_type: int | None,
+    *,
+    service_payload_url: str | None,
+    config_data: Mapping[str, str] | None,
+    service_interface: int | None,
+) -> None:
+    if service_payload_url is not None and bot_type != UserProfile.OUTGOING_WEBHOOK_BOT:
+        raise JsonableError(_("Only outgoing-webhook bots have service_payload_url."))
+    if service_interface is not None:
+        if bot_type != UserProfile.OUTGOING_WEBHOOK_BOT:
+            raise JsonableError(_("Only outgoing-webhook bots have service_interface."))
+        check_valid_interface_type(service_interface)
+    if config_data is not None and bot_type != UserProfile.EMBEDDED_BOT:
+        raise JsonableError(_("Only embedded bots have config_data."))
+
+
 def is_administrator_role(role: int) -> bool:
     return role in {UserProfile.ROLE_REALM_ADMINISTRATOR, UserProfile.ROLE_REALM_OWNER}
 
@@ -531,10 +548,7 @@ def validate_user_custom_profile_field(
         return validator(var_name, value)
     elif field_type == CustomProfileField.DROPDOWN:
         choice_field_validator = CustomProfileField.DROPDOWN_FIELD_VALIDATORS[field_type]
-        field_data = field.field_data
-        # Put an assertion so that mypy doesn't complain.
-        assert field_data is not None
-        return choice_field_validator(var_name, field_data, value)
+        return choice_field_validator(var_name, field.field_data, value)
     elif field_type == CustomProfileField.USER:
         user_field_validator = CustomProfileField.USER_FIELD_VALIDATORS[field_type]
         return user_field_validator(realm_id, value, False)
@@ -777,11 +791,14 @@ def check_can_access_user(
         recipient__type__in=[Recipient.STREAM, Recipient.DIRECT_MESSAGE_GROUP],
     ).values_list("recipient_id", flat=True)
 
+    # A user retains access to a deactivated user they
+    # share a direct message group with.
     return Subscription.objects.filter(
+        Q(recipient__type=Recipient.STREAM, is_user_active=True)
+        | Q(recipient__type=Recipient.DIRECT_MESSAGE_GROUP),
         recipient_id__in=subscribed_recipient_ids,
         user_profile=target_user,
         active=True,
-        is_user_active=True,
     ).exists()
 
 
@@ -798,11 +815,14 @@ def get_inaccessible_users_queryset(
         recipient__type__in=[Recipient.STREAM, Recipient.DIRECT_MESSAGE_GROUP],
     ).values("recipient_id")
 
+    # Deactivated users remain accessible through a shared
+    # direct message group.
     common_subscriptions = Subscription.objects.filter(
+        Q(recipient__type=Recipient.STREAM, is_user_active=True)
+        | Q(recipient__type=Recipient.DIRECT_MESSAGE_GROUP),
         recipient_id__in=acting_user_recipient_ids,
         user_profile_id=OuterRef("pk"),
         active=True,
-        is_user_active=True,
     )
     # All users can access all the bots, so we exclude them.
     target_human_users = UserProfile.objects.filter(id__in=target_user_ids, is_bot=False)

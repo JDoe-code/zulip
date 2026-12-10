@@ -1,6 +1,7 @@
 from typing import Literal, cast
 
 from zerver.actions.user_topics import do_set_user_topic_visibility_policy
+from zerver.lib.cache import cache_delete, to_dict_cache_key_id
 from zerver.lib.emoji import check_emoji_request, get_emoji_data
 from zerver.lib.event_types import BaseEvent, ReactionAddEvent, ReactionRemoveEvent, ReactionType
 from zerver.lib.exceptions import ReactionExistsError
@@ -11,7 +12,6 @@ from zerver.lib.message import (
     should_change_visibility_policy,
     visibility_policy_for_participation,
 )
-from zerver.lib.message_cache import update_message_cache
 from zerver.lib.streams import access_stream_by_id
 from zerver.lib.user_message import create_historical_user_messages
 from zerver.models import Message, Reaction, UserProfile
@@ -45,8 +45,8 @@ def notify_reaction_update(
             reaction_type=reaction_type,
         )
 
-    # Update the cached message since new reaction is added.
-    update_message_cache([message])
+    # The cached message includes its reactions.
+    cache_delete(to_dict_cache_key_id(message.id))
 
     user_ids = event_recipient_ids_for_action_on_messages([message.id], message.is_channel_message)
     send_event_on_commit(user_profile.realm, event, list(user_ids))
@@ -84,7 +84,6 @@ def do_add_reaction(
     ]:
         stream_id = message.recipient.type_id
         (stream, sub) = access_stream_by_id(user_profile, stream_id)
-        assert stream is not None
         if sub:
             new_visibility_policy = visibility_policy_for_participation(user_profile, sub.is_muted)
             if new_visibility_policy and should_change_visibility_policy(
@@ -110,8 +109,14 @@ def check_add_reaction(
     emoji_code: str | None,
     reaction_type: str | None,
 ) -> None:
+    # notify_reaction_update reads the edit history to update the
+    # message cache.
     message, user_message = access_message_and_usermessage(
-        user_profile, message_id, lock_message=True, is_modifying_message=True
+        user_profile,
+        message_id,
+        lock_message=True,
+        is_modifying_message=True,
+        fetch_edit_history=True,
     )
 
     if emoji_code is None or reaction_type is None:

@@ -124,10 +124,12 @@ class NarrowParameter(BaseModel):
         try:
             self.operand = operand_validator("operand", self.operand)
             self.operator = check_string("operator", self.operator)
-            if self.negated is not None:
-                self.negated = check_bool("negated", self.negated)
+            self.negated = check_bool("negated", self.negated)
         except ValidationError as error:
             raise JsonableError(error.message)
+
+        if isinstance(self.operand, str) and "\x00" in self.operand:
+            raise JsonableError(_("Narrow operand must not contain null bytes"))
 
         # whitelist the fields we care about for now
         return self

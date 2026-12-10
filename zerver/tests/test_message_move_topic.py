@@ -559,7 +559,9 @@ class MessageMoveTopicTest(ZulipTestCase):
             [stream_name, already_muted_topic_name],
         ]
         set_topic_visibility_policy(hamlet, muted_topics, UserTopic.VisibilityPolicy.MUTED)
-        set_topic_visibility_policy(cordelia, muted_topics, UserTopic.VisibilityPolicy.MUTED)
+        set_topic_visibility_policy(
+            cordelia, [*muted_topics, [stream_name, "Topic3"]], UserTopic.VisibilityPolicy.MUTED
+        )
 
         # users that need to be notified by send_event in the case of change-topic-name operation.
         users_to_be_notified_via_muted_topics_event: list[int] = []
@@ -575,11 +577,10 @@ class MessageMoveTopicTest(ZulipTestCase):
 
         change_all_topic_name = "Topic 1 edited"
         # Verify how many total database queries are required. We
-        # expect 6 queries (4/visibility_policy to update the muted
-        # state + 1/user with a UserTopic row for the events data)
-        # beyond what is typical were there not UserTopic records to
-        # update. Ideally, we'd eliminate the per-user component.
-        with self.assert_database_query_count(26):
+        # expect 5 queries/visibility_policy (4 to update the muted
+        # state + 1 for the events data) beyond what is typical were
+        # there not UserTopic records to update.
+        with self.assert_database_query_count(22):
             check_update_message(
                 user_profile=hamlet,
                 message_id=message_id,
@@ -595,12 +596,18 @@ class MessageMoveTopicTest(ZulipTestCase):
         # Here we assert that the expected users are notified properly.
         users_notified_via_muted_topics_event: list[int] = []
         users_notified_via_user_topic_event: list[int] = []
+        muted_topic_names_by_user_id: dict[int, list[str]] = {}
         for call_args in mock_send_event_on_commit.call_args_list:
             (_arg_realm, arg_event, arg_notified_users) = call_args[0]
             if arg_event.type == "user_topic":
                 users_notified_via_user_topic_event.append(*arg_notified_users)
             elif arg_event.type == "muted_topics":
                 users_notified_via_muted_topics_event.append(*arg_notified_users)
+                muted_topic_names_by_user_id[arg_notified_users[0]] = sorted(
+                    topic_name
+                    for muted_stream_name, topic_name, _last_updated in arg_event.muted_topics
+                    if muted_stream_name == stream_name
+                )
         self.assertEqual(
             sorted(users_notified_via_muted_topics_event),
             sorted(users_to_be_notified_via_muted_topics_event),
@@ -608,6 +615,16 @@ class MessageMoveTopicTest(ZulipTestCase):
         self.assertEqual(
             sorted(users_notified_via_user_topic_event),
             sorted(users_to_be_notified_via_user_topic_event),
+        )
+        # Each user's muted_topics event lists their own muted topics.
+        self.assertEqual(
+            muted_topic_names_by_user_id,
+            {
+                hamlet.id: sorted([already_muted_topic_name, change_all_topic_name, "Topic2"]),
+                cordelia.id: sorted(
+                    [already_muted_topic_name, change_all_topic_name, "Topic2", "Topic3"]
+                ),
+            },
         )
 
         assert_is_topic_muted(hamlet, stream.id, "Topic1", muted=False)
@@ -676,7 +693,7 @@ class MessageMoveTopicTest(ZulipTestCase):
         set_topic_visibility_policy(desdemona, muted_topics, UserTopic.VisibilityPolicy.MUTED)
         set_topic_visibility_policy(cordelia, muted_topics, UserTopic.VisibilityPolicy.MUTED)
 
-        with self.assert_database_query_count(27):
+        with self.assert_database_query_count(21):
             check_update_message(
                 user_profile=desdemona,
                 message_id=message_id,
@@ -706,7 +723,7 @@ class MessageMoveTopicTest(ZulipTestCase):
         ]
         set_topic_visibility_policy(desdemona, muted_topics, UserTopic.VisibilityPolicy.MUTED)
         set_topic_visibility_policy(cordelia, muted_topics, UserTopic.VisibilityPolicy.MUTED)
-        with self.assert_database_query_count(34):
+        with self.assert_database_query_count(28):
             check_update_message(
                 user_profile=desdemona,
                 message_id=message_id,
@@ -739,7 +756,7 @@ class MessageMoveTopicTest(ZulipTestCase):
         set_topic_visibility_policy(desdemona, muted_topics, UserTopic.VisibilityPolicy.MUTED)
         set_topic_visibility_policy(cordelia, muted_topics, UserTopic.VisibilityPolicy.MUTED)
 
-        with self.assert_database_query_count(30):
+        with self.assert_database_query_count(24):
             check_update_message(
                 user_profile=desdemona,
                 message_id=message_id,
@@ -873,9 +890,7 @@ class MessageMoveTopicTest(ZulipTestCase):
         # aaron still doesn't have visibility_policy set for any topic.
         #
         # Note: We have used two users with UNMUTED 'Topic1' to verify that the query count
-        # doesn't increase (in order to update UserTopic records) with an increase in users.
-        # (We are using bulk database operations.)
-        # 1 query/user is added in order to send muted_topics event.(which will be deprecated)
+        # doesn't increase with an increase in users. (We are using bulk database operations.)
         topics = [
             [stream_name, "Topic1"],
             [stream_name, "Topic2"],
@@ -897,7 +912,7 @@ class MessageMoveTopicTest(ZulipTestCase):
             users_to_be_notified_via_muted_topics_event.append(user_topic.user_profile_id)
 
         change_all_topic_name = "Topic 1 edited"
-        with self.assert_database_query_count(31):
+        with self.assert_database_query_count(27):
             check_update_message(
                 user_profile=hamlet,
                 message_id=message_id,
@@ -1036,7 +1051,7 @@ class MessageMoveTopicTest(ZulipTestCase):
                 user, [[stream_name, "partial move topic"]], UserTopic.VisibilityPolicy.MUTED
             )
 
-        with self.assert_database_query_count(33):
+        with self.assert_database_query_count(31):
             check_update_message(
                 user_profile=hamlet,
                 message_id=second_message_id,
@@ -1837,15 +1852,16 @@ class MessageMoveTopicTest(ZulipTestCase):
         self.send_stream_message(user_profile, stream.name, topic_name="test", content="Second")
         self.send_stream_message(user_profile, stream.name, topic_name="test", content="third")
 
-        result = self.client_patch(
-            "/json/messages/" + str(msg_id),
-            {
-                "topic": "edited",
-                "propagate_mode": "change_all",
-                "send_notification_to_old_thread": "true",
-                "send_notification_to_new_thread": "true",
-            },
-        )
+        with self.assert_database_query_count(37):
+            result = self.client_patch(
+                "/json/messages/" + str(msg_id),
+                {
+                    "topic": "edited",
+                    "propagate_mode": "change_all",
+                    "send_notification_to_old_thread": "true",
+                    "send_notification_to_new_thread": "true",
+                },
+            )
 
         self.assert_json_success(result)
 
@@ -2163,11 +2179,13 @@ class MessageMoveTopicTest(ZulipTestCase):
         self.assert_json_error(result, "Nothing to change")
 
         resolved_topic_name = RESOLVED_TOPIC_PREFIX + original_topic_name
-        result = self.resolve_topic_containing_message(
-            admin_user,
-            id1,
-            HTTP_ACCEPT_LANGUAGE="de",
-        )
+        with self.assert_database_query_count(30):
+            result = self.api_patch(
+                admin_user,
+                f"/api/v1/messages/{id1}",
+                {"topic": resolved_topic_name, "propagate_mode": "change_all"},
+                HTTP_ACCEPT_LANGUAGE="de",
+            )
 
         self.assert_json_success(result)
         for msg_id in [id1, id2]:
@@ -2182,6 +2200,10 @@ class MessageMoveTopicTest(ZulipTestCase):
         self.assertEqual(
             messages[2].content,
             f"@_**Iago|{admin_user.id}** has marked this topic as resolved.",
+        )
+        self.assertEqual(
+            messages[2].rendered_content,
+            f'<p><span class="user-mention silent" data-user-id="{admin_user.id}">Iago</span> has marked this topic as resolved.</p>',
         )
 
         unresolved_topic_name = original_topic_name

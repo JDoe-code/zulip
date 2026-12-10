@@ -47,6 +47,7 @@ from corporate.models.plans import (
     get_current_plan_by_customer,
     get_current_plan_by_realm,
 )
+from corporate.models.sponsorships import ZulipSponsorshipRequest
 from corporate.models.stripe_state import Event, Invoice
 from zerver.actions.create_realm import do_create_realm
 from zerver.actions.realm_settings import do_deactivate_realm, do_reactivate_realm
@@ -942,7 +943,6 @@ class StripeTest(StripeTestCase):
             )
 
             # Customer pays the invoice
-            assert invoice.id is not None
             stripe.Invoice.pay(invoice.id, paid_out_of_band=True)
             self.send_stripe_webhook_events(cursor, "invoice.paid")
 
@@ -983,7 +983,6 @@ class StripeTest(StripeTestCase):
         customer = Customer.objects.get(realm=user.realm)
         stripe_customer_id = assert_is_not_none(customer.stripe_customer_id)
         [stripe_invoice] = iter(stripe.Invoice.list(customer=stripe_customer_id))
-        assert stripe_invoice.id is not None
         self.assertEqual(stripe_invoice.status, "open")
 
         invoice = Invoice.objects.get(customer=customer, stripe_invoice_id=stripe_invoice.id)
@@ -1208,7 +1207,6 @@ class StripeTest(StripeTestCase):
 
             cursor = self.pin_event_cursor()
             # Customer pays the invoice
-            assert invoice.id is not None
             stripe.Invoice.pay(invoice.id, paid_out_of_band=True)
             self.send_stripe_webhook_events(cursor, "invoice.paid")
 
@@ -1394,7 +1392,6 @@ class StripeTest(StripeTestCase):
 
             # Customer decides to pay later
             cursor = self.pin_event_cursor()
-            assert invoice.id is not None
             stripe.Invoice.pay(invoice.id, paid_out_of_band=True)
             self.send_stripe_webhook_events(cursor, "invoice.paid")
 
@@ -1679,7 +1676,6 @@ class StripeTest(StripeTestCase):
         with self.assertLogs("corporate.stripe", "WARNING"):
             self.send_stripe_webhook_events(cursor_before_upgrade)
 
-        assert hamlet_invoice.id is not None
         self.assert_details_of_valid_invoice_payment_from_event_status_endpoint(
             hamlet_invoice.id,
             {
@@ -2216,7 +2212,6 @@ class StripeTest(StripeTestCase):
         stripe_customer_id = customer.stripe_customer_id
         assert stripe_customer_id is not None
         stripe_invoice = stripe.Invoice.create(customer=stripe_customer_id)
-        assert stripe_invoice.id is not None
         stripe.InvoiceItem.create(
             invoice=stripe_invoice.id, amount=5000, currency="usd", customer=stripe_customer_id
         )
@@ -2753,7 +2748,6 @@ class StripeTest(StripeTestCase):
         self.assertEqual(annual_plan.automanage_licenses, True)
         self.assertEqual(annual_plan.billing_schedule, CustomerPlan.BILLING_SCHEDULE_ANNUAL)
 
-        assert self.now is not None
         with (
             self.assertLogs("corporate.stripe", "INFO") as m,
             time_machine.travel(self.now, tick=False),
@@ -3742,7 +3736,6 @@ class StripeTest(StripeTestCase):
             days_until_due=30,
             statement_descriptor="Zulip Cloud Standard",
         )
-        assert stripe_invoice.id is not None
         stripe.InvoiceItem.create(
             invoice=stripe_invoice.id,
             currency="usd",
@@ -3762,7 +3755,6 @@ class StripeTest(StripeTestCase):
             days_until_due=30,
             statement_descriptor="Zulip Cloud Standard",
         )
-        assert stripe_invoice.id is not None
         stripe.InvoiceItem.create(
             invoice=stripe_invoice.id,
             currency="usd",
@@ -3813,7 +3805,6 @@ class StripeTest(StripeTestCase):
                 days_until_due=DEFAULT_INVOICE_DAYS_UNTIL_DUE,
                 statement_descriptor="Zulip Cloud Standard",
             )
-            assert invoice.id is not None
             stripe.InvoiceItem.create(
                 invoice=invoice.id,
                 amount=10000,
@@ -4458,6 +4449,40 @@ class RequiresBillingAccessTest(StripeTestCase):
             if pat.startswith("json/") and not (pat.startswith(("json/realm/", "json/server/")))
         }
         self.assert_length(json_endpoints, len(tested_endpoints))
+
+    def test_json_endpoints_for_demo_organizations(self) -> None:
+        demo_owner = self.create_demo_organization_owner()
+        realm = demo_owner.realm
+        self.assertTrue(demo_owner.has_billing_access)
+
+        for url in [
+            "/json/billing/upgrade",
+            "/json/billing/session/start_card_update_session",
+            "/json/upgrade/session/start_card_update_session",
+        ]:
+            result = self.client_post(url, {}, subdomain=realm.subdomain)
+            self.assert_json_error(result, "Not allowed for demo organizations")
+        result = self.client_patch("/json/billing/plan", {}, subdomain=realm.subdomain)
+        self.assert_json_error(result, "Not allowed for demo organizations")
+        result = self.client_get("/json/billing/event/status", {}, subdomain=realm.subdomain)
+        self.assert_json_error(result, "Not allowed for demo organizations")
+
+        # Test sponsorship view with valid data.
+        sponsorship_data = {
+            "organization_type": Realm.ORG_TYPES["opensource"]["id"],
+            "website": "https://example.com/",
+            "description": "Demo example sponsorship request.",
+            "expected_total_users": "10",
+            "plan_to_use_zulip": "For chat.",
+            "paid_users_count": "1",
+            "paid_users_description": "We have 1 paid staff member.",
+        }
+        result = self.client_post(
+            "/json/billing/sponsorship", sponsorship_data, subdomain=realm.subdomain
+        )
+        self.assert_json_error(result, "Not allowed for demo organizations")
+        self.assertIsNone(get_customer_by_realm(realm))
+        self.assertFalse(ZulipSponsorshipRequest.objects.exists())
 
     @mock_stripe()
     def test_billing_page_permissions(self, *mocks: Mock) -> None:

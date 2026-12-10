@@ -811,6 +811,10 @@ export function can_view_subscribers(sub: StreamSubscription): boolean {
     return has_metadata_access(sub);
 }
 
+export function can_view_personal_settings(sub: StreamSubscription): boolean {
+    return sub.subscribed && !sub.is_archived;
+}
+
 export function can_subscribe_others(sub: StreamSubscription): boolean {
     if (!has_content_access(sub)) {
         return false;
@@ -1038,7 +1042,7 @@ export function user_can_move_messages_within_channel(stream: StreamSubscription
 
 export function is_subscribed(stream_id: number): boolean {
     const sub = sub_store.get(stream_id);
-    return sub ? sub.subscribed : false;
+    return sub?.subscribed ?? false;
 }
 
 export function get_stream_privacy_policy(stream_id: number): string {
@@ -1057,12 +1061,12 @@ export function is_stream_archived_by_id(stream_id: number): boolean {
     // If you've already got a channel object, you can just use
     // `sub.is_archived` directly instead of calling this function.
     const sub = sub_store.get(stream_id);
-    return sub ? sub.is_archived : false;
+    return sub?.is_archived ?? false;
 }
 
 export function is_web_public(stream_id: number): boolean {
     const sub = sub_store.get(stream_id);
-    return sub ? sub.is_web_public : false;
+    return sub?.is_web_public ?? false;
 }
 
 export function is_invite_only_by_stream_id(stream_id: number): boolean {
@@ -1189,6 +1193,7 @@ export function create_sub_from_server_data(
         newly_subscribed: false,
         is_muted: false,
         pin_to_top: false,
+        web_left_sidebar_topics_order: settings_config.web_left_sidebar_topics_order_inherit,
         desktop_notifications: null,
         audible_notifications: null,
         push_notifications: null,

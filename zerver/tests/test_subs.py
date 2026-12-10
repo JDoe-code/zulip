@@ -39,6 +39,8 @@ from zerver.lib.attachments import (
     validate_attachment_request,
     validate_attachment_request_for_spectator_access,
 )
+from zerver.lib.cache import cache_get, display_recipient_cache_key
+from zerver.lib.display_recipient import bulk_fetch_stream_names
 from zerver.lib.exceptions import JsonableError
 from zerver.lib.message import UnreadStreamInfo, aggregate_unread_data, get_raw_unread_data
 from zerver.lib.stream_color import STREAM_ASSIGNMENT_COLORS, pick_colors
@@ -67,7 +69,7 @@ from zerver.lib.subscription_info import (
     validate_user_access_to_subscribers_helper,
 )
 from zerver.lib.test_classes import ZulipTestCase, get_topic_messages
-from zerver.lib.test_helpers import cache_tries_captured
+from zerver.lib.test_helpers import cache_tries_captured, most_recent_message
 from zerver.lib.types import UserGroupMembersData
 from zerver.lib.user_groups import UserGroupMembershipDetails, get_group_setting_value_for_api
 from zerver.models import (
@@ -87,6 +89,7 @@ from zerver.models import (
 from zerver.models.groups import SystemGroups
 from zerver.models.realm_audit_logs import AuditLogEventType
 from zerver.models.realms import get_realm
+from zerver.models.recipients import get_direct_message_group
 from zerver.models.streams import StreamTopicsPolicyEnum, get_default_stream_groups, get_stream
 from zerver.models.users import (
     active_non_guest_user_ids,
@@ -280,7 +283,6 @@ class StreamAdminTest(ZulipTestCase):
             event_type=AuditLogEventType.CHANNEL_PROPERTY_CHANGED,
             modified_stream=stream,
         ).order_by("-id")[1]
-        assert invite_only_log is not None
 
         expected_extra_data = {
             RealmAuditLog.OLD_VALUE: True,
@@ -370,7 +372,6 @@ class StreamAdminTest(ZulipTestCase):
             event_type=AuditLogEventType.CHANNEL_PROPERTY_CHANGED,
             modified_stream=stream,
         ).order_by("-id")[1]
-        assert invite_only_log is not None
 
         expected_extra_data = {
             RealmAuditLog.OLD_VALUE: False,
@@ -1275,6 +1276,7 @@ class StreamAdminTest(ZulipTestCase):
         owner = self.example_user("desdemona")
         realm = owner.realm
         cordelia = self.example_user("cordelia")
+        polonius = self.example_user("polonius")
         private_stream_public_history = self.make_stream(
             "private_stream_public_history",
             realm=realm,
@@ -1292,18 +1294,23 @@ class StreamAdminTest(ZulipTestCase):
         self.assertFalse(attachment.is_realm_public)
 
         # User should be able to see the attachment if they have
-        # content access to a channel with public history.
+        # content access to a channel with public history, but guests
+        # are never granted content access by these groups.
         for setting_name in Stream.stream_permission_group_settings_requiring_content_access:
             self.assertFalse(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
             do_change_stream_group_based_setting(
                 private_stream_public_history,
                 setting_name,
-                UserGroupMembersData(direct_members=[cordelia.id], direct_subgroups=[]),
+                UserGroupMembersData(
+                    direct_members=[cordelia.id, polonius.id], direct_subgroups=[]
+                ),
                 acting_user=cordelia,
             )
             self.assertFalse(check_subscriptions_exists(cordelia, private_stream_public_history))
             self.assertTrue(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
             attachment.refresh_from_db()
             self.assertFalse(attachment.is_realm_public)
@@ -1337,24 +1344,31 @@ class StreamAdminTest(ZulipTestCase):
         # sent.
         for setting_name in Stream.stream_permission_group_settings_requiring_content_access:
             self.assertFalse(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
             do_change_stream_group_based_setting(
                 private_stream_protected_history,
                 setting_name,
-                UserGroupMembersData(direct_members=[cordelia.id], direct_subgroups=[]),
+                UserGroupMembersData(
+                    direct_members=[cordelia.id, polonius.id], direct_subgroups=[]
+                ),
                 acting_user=cordelia,
             )
             self.assertFalse(check_subscriptions_exists(cordelia, private_stream_protected_history))
             self.assertFalse(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
 
             # They should not have access to the upload if they are
             # subscribed to the channel but they were not subscribed at
             # the time of upload.
             self.subscribe(cordelia, "private_stream_protected_history")
+            self.subscribe(polonius, "private_stream_protected_history")
             self.assertFalse(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
             self.unsubscribe(cordelia, "private_stream_protected_history")
+            self.unsubscribe(polonius, "private_stream_protected_history")
             attachment.refresh_from_db()
 
             nobody_group = NamedUserGroup.objects.get(
@@ -1366,23 +1380,30 @@ class StreamAdminTest(ZulipTestCase):
 
         # User should be able to see the attachment if they have
         # content access to a private channel with protected history
-        # and were subscribed to the channel when the upload was sent.
+        # and were subscribed to the channel when the upload was sent,
+        # unless they are a guest.
         self.subscribe(cordelia, "private_stream_protected_history")
+        self.subscribe(polonius, "private_stream_protected_history")
         body = f"Second message ...[zulip2.txt](http://{realm.host}" + url + ")"
         msg_id = self.send_stream_message(owner, "private_stream_protected_history", body, "test")
         attachment = Attachment.objects.get(messages__id=msg_id)
         self.unsubscribe(cordelia, "private_stream_protected_history")
+        self.unsubscribe(polonius, "private_stream_protected_history")
         for setting_name in Stream.stream_permission_group_settings_requiring_content_access:
             self.assertFalse(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
             do_change_stream_group_based_setting(
                 private_stream_protected_history,
                 setting_name,
-                UserGroupMembersData(direct_members=[cordelia.id], direct_subgroups=[]),
+                UserGroupMembersData(
+                    direct_members=[cordelia.id, polonius.id], direct_subgroups=[]
+                ),
                 acting_user=cordelia,
             )
             self.assertFalse(check_subscriptions_exists(cordelia, private_stream_protected_history))
             self.assertTrue(validate_attachment_request(cordelia, attachment.path_id)[0])
+            self.assertFalse(validate_attachment_request(polonius, attachment.path_id)[0])
             self.assertTrue(validate_attachment_request(owner, attachment.path_id)[0])
             attachment.refresh_from_db()
             self.assertFalse(attachment.is_realm_public)
@@ -1805,9 +1826,20 @@ class StreamAdminTest(ZulipTestCase):
         realm = user_profile.realm
         stream = self.subscribe(user_profile, "stream_name")
 
+        assert stream.recipient_id is not None
+        recipient_tuples = {(stream.recipient_id, Recipient.STREAM, stream.id)}
+        self.assertEqual(
+            bulk_fetch_stream_names(recipient_tuples), {stream.recipient_id: "stream_name"}
+        )
+        self.assertEqual(cache_get(display_recipient_cache_key(stream.recipient_id)), "stream_name")
+
         self.set_user_role(user_profile, UserProfile.ROLE_REALM_ADMINISTRATOR)
         result = self.client_patch(f"/json/streams/{stream.id}", {"new_name": "stream_name1"})
         self.assert_json_success(result)
+        self.assertIsNone(cache_get(display_recipient_cache_key(stream.recipient_id)))
+        self.assertEqual(
+            bulk_fetch_stream_names(recipient_tuples), {stream.recipient_id: "stream_name1"}
+        )
 
         result = self.client_patch(f"/json/streams/{stream.id}", {"new_name": "stream_name1"})
         self.assert_json_error(result, "Channel already has that name.")
@@ -2148,13 +2180,13 @@ class StreamAdminTest(ZulipTestCase):
         expected_notification = (
             f"@_**{user_profile.full_name}|{user_profile.id}** changed the description for this channel.\n\n"
             "* **Old description:**\n"
-            "```` quote\n"
+            "```quote\n"
             "Test description\n"
-            "````\n"
+            "```\n"
             "* **New description:**\n"
-            "```` quote\n"
+            "```quote\n"
             "*No description.*\n"
-            "````"
+            "```"
         )
         self.assertEqual(messages[-1].content, expected_notification)
 
@@ -2170,13 +2202,13 @@ class StreamAdminTest(ZulipTestCase):
         expected_notification = (
             f"@_**{user_profile.full_name}|{user_profile.id}** changed the description for this channel.\n\n"
             "* **Old description:**\n"
-            "```` quote\n"
+            "```quote\n"
             "*No description.*\n"
-            "````\n"
+            "```\n"
             "* **New description:**\n"
-            "```` quote\n"
+            "```quote\n"
             "Test description\n"
-            "````"
+            "```"
         )
         self.assertEqual(messages[-1].content, expected_notification)
 
@@ -2192,13 +2224,13 @@ class StreamAdminTest(ZulipTestCase):
         expected_notification = (
             f"@_**{user_profile.full_name}|{user_profile.id}** changed the description for this channel.\n\n"
             "* **Old description:**\n"
-            "```` quote\n"
+            "```quote\n"
             "Test description\n"
-            "````\n"
+            "```\n"
             "* **New description:**\n"
-            "```` quote\n"
+            "```quote\n"
             "a multi line description\n"
-            "````"
+            "```"
         )
         self.assertEqual(messages[-1].content, expected_notification)
 
@@ -2213,6 +2245,25 @@ class StreamAdminTest(ZulipTestCase):
             "property": "description",
         }
         self.assertEqual(realm_audit_log.extra_data, expected_extra_data)
+
+        result = self.client_patch(
+            f"/json/streams/{stream_id}",
+            {"description": "Breaking out\r````\r**Not quoted**"},
+        )
+        self.assert_json_success(result)
+        messages = get_topic_messages(user_profile, stream, "channel events")
+        self.assertTrue(
+            messages[-1].content.endswith(
+                "* **New description:**\n"
+                "`````quote\n"
+                "Breaking out\r````\r**Not quoted**\n"
+                "````\n"
+                "`````"
+            )
+        )
+        assert messages[-1].rendered_content is not None
+        self.assertNotIn("<strong>Not quoted</strong>", messages[-1].rendered_content)
+        self.assertTrue(messages[-1].rendered_content.endswith("</blockquote>"))
 
         # Test notification is not sent in `channel events` if `send_channel_events_messages` is `False`.
         do_set_realm_property(stream.realm, "send_channel_events_messages", False, acting_user=None)
@@ -2296,7 +2347,7 @@ class StreamAdminTest(ZulipTestCase):
         self.assert_length(messages, 1)
         expected_notification = (
             f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
-            "* **Old retention period**: Forever\n"
+            "* **Old retention period**: Forever (organization default)\n"
             "* **New retention period**: 2 days\n\n"
             "Messages in this channel will now be automatically deleted 2 days after they are sent."
         )
@@ -2340,7 +2391,7 @@ class StreamAdminTest(ZulipTestCase):
         expected_notification = (
             f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
             "* **Old retention period**: 8 days\n"
-            "* **New retention period**: Forever\n\n"
+            "* **New retention period**: Forever (organization default)\n\n"
             "Messages in this channel will now be retained forever."
         )
         self.assertEqual(messages[2].content, expected_notification)
@@ -2353,6 +2404,87 @@ class StreamAdminTest(ZulipTestCase):
             RealmAuditLog.NEW_VALUE: None,
         }
         self.assertEqual(realm_audit_log.extra_data, expected_extra_data)
+
+        # Go from realm default (forever) to forever
+        result = self.client_patch(
+            f"/json/streams/{stream.id}",
+            {"message_retention_days": orjson.dumps("unlimited").decode()},
+        )
+        self.assert_json_success(result)
+        messages = get_topic_messages(user_profile, stream, "channel events")
+        self.assert_length(messages, 4)
+        expected_notification = (
+            f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
+            "* **Old retention period**: Forever (organization default)\n"
+            "* **New retention period**: Forever\n\n"
+            "Messages in this channel will now be retained forever."
+        )
+        self.assertEqual(messages[3].content, expected_notification)
+
+        # Go from forever to realm default (forever)
+        result = self.client_patch(
+            f"/json/streams/{stream.id}",
+            {"message_retention_days": orjson.dumps("realm_default").decode()},
+        )
+        self.assert_json_success(result)
+        messages = get_topic_messages(user_profile, stream, "channel events")
+        self.assert_length(messages, 5)
+        expected_notification = (
+            f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
+            "* **Old retention period**: Forever\n"
+            "* **New retention period**: Forever (organization default)\n\n"
+            "Messages in this channel will now be retained forever."
+        )
+        self.assertEqual(messages[4].content, expected_notification)
+
+        do_set_realm_property(realm, "message_retention_days", 10, acting_user=None)
+
+        # Go from realm default (10 days) to 10 days
+        result = self.client_patch(
+            f"/json/streams/{stream.id}", {"message_retention_days": orjson.dumps(10).decode()}
+        )
+        self.assert_json_success(result)
+        messages = get_topic_messages(user_profile, stream, "channel events")
+        self.assert_length(messages, 6)
+        expected_notification = (
+            f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
+            "* **Old retention period**: 10 days (organization default)\n"
+            "* **New retention period**: 10 days\n\n"
+            "Messages in this channel will now be automatically deleted 10 days after they are sent."
+        )
+        self.assertEqual(messages[5].content, expected_notification)
+
+        # Go from 10 days to realm default (10 days)
+        result = self.client_patch(
+            f"/json/streams/{stream.id}",
+            {"message_retention_days": orjson.dumps("realm_default").decode()},
+        )
+        self.assert_json_success(result)
+        messages = get_topic_messages(user_profile, stream, "channel events")
+        self.assert_length(messages, 7)
+        expected_notification = (
+            f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
+            "* **Old retention period**: 10 days\n"
+            "* **New retention period**: 10 days (organization default)\n\n"
+            "Messages in this channel will now be automatically deleted 10 days after they are sent."
+        )
+        self.assertEqual(messages[6].content, expected_notification)
+
+        # Go from realm default (10 days) to forever
+        result = self.client_patch(
+            f"/json/streams/{stream.id}",
+            {"message_retention_days": orjson.dumps("unlimited").decode()},
+        )
+        self.assert_json_success(result)
+        messages = get_topic_messages(user_profile, stream, "channel events")
+        self.assert_length(messages, 8)
+        expected_notification = (
+            f"@_**Desdemona|{user_profile.id}** has changed the [message retention period](/help/message-retention-policy) for this channel:\n"
+            "* **Old retention period**: 10 days (organization default)\n"
+            "* **New retention period**: Forever\n\n"
+            "Messages in this channel will now be retained forever."
+        )
+        self.assertEqual(messages[7].content, expected_notification)
 
         # Test notification is not sent in `channel events` if `send_channel_events_messages` is `False`.
         do_set_realm_property(stream.realm, "send_channel_events_messages", False, acting_user=None)
@@ -3249,9 +3381,11 @@ class StreamAdminTest(ZulipTestCase):
         If you're a realm admin, you can remove people from public streams, even
         those you aren't on.
         """
+        cordelia = self.example_user("cordelia")
+        iago = self.example_user("iago")
         result = self.attempt_unsubscribe_of_principal(
-            query_count=15,
-            target_users=[self.example_user("cordelia")],
+            query_count=36,
+            target_users=[cordelia],
             is_realm_admin=True,
             is_subbed=True,
             invite_only=False,
@@ -3261,24 +3395,29 @@ class StreamAdminTest(ZulipTestCase):
         self.assert_length(json["removed"], 1)
         self.assert_length(json["not_removed"], 0)
 
+        msg = most_recent_message(cordelia)
+        self.assertEqual(msg.recipient.type, Recipient.DIRECT_MESSAGE_GROUP)
+        self.assertEqual(msg.sender_id, self.notification_bot(cordelia.realm).id)
+        self.assertEqual(
+            msg.content,
+            f"@_**Iago|{iago.id}** unsubscribed you from #**hümbüǵ**.",
+        )
+
     def test_realm_admin_remove_multiple_users_from_stream(self) -> None:
         """
         If you're a realm admin, you can remove multiple users from a stream.
 
-        TODO: We have too many queries for this situation--each additional
-              user leads to 4 more queries.
-
-              Fortunately, some of the extra work here is in
-              do_mark_stream_messages_as_read, which gets deferred
-              using a queue.
+        The queries that each additional user leads to are for marking
+        their messages in the stream as read, which gets deferred
+        using a queue.
         """
         target_users = [
             self.example_user(name)
             for name in ["cordelia", "prospero", "iago", "hamlet", "outgoing_webhook_bot"]
         ]
         result = self.attempt_unsubscribe_of_principal(
-            query_count=22,
-            cache_count=12,
+            query_count=43,
+            cache_count=26,
             target_users=target_users,
             is_realm_admin=True,
             is_subbed=True,
@@ -3294,9 +3433,11 @@ class StreamAdminTest(ZulipTestCase):
         If you're a realm admin, you can remove other people from private streams you
         are on.
         """
+        cordelia = self.example_user("cordelia")
+        iago = self.example_user("iago")
         result = self.attempt_unsubscribe_of_principal(
-            query_count=18,
-            target_users=[self.example_user("cordelia")],
+            query_count=39,
+            target_users=[cordelia],
             is_realm_admin=True,
             is_subbed=True,
             invite_only=True,
@@ -3306,14 +3447,24 @@ class StreamAdminTest(ZulipTestCase):
         self.assert_length(json["removed"], 1)
         self.assert_length(json["not_removed"], 0)
 
+        msg = most_recent_message(cordelia)
+        self.assertEqual(msg.recipient.type, Recipient.DIRECT_MESSAGE_GROUP)
+        self.assertEqual(msg.sender_id, self.notification_bot(cordelia.realm).id)
+        self.assertEqual(
+            msg.content,
+            f"@_**Iago|{iago.id}** unsubscribed you from #**hümbüǵ**.",
+        )
+
     def test_realm_admin_remove_others_from_unsubbed_private_stream(self) -> None:
         """
         If you're a realm admin, you can remove people from private
         streams you aren't on.
         """
+        cordelia = self.example_user("cordelia")
+        iago = self.example_user("iago")
         result = self.attempt_unsubscribe_of_principal(
-            query_count=18,
-            target_users=[self.example_user("cordelia")],
+            query_count=40,
+            target_users=[cordelia],
             is_realm_admin=True,
             is_subbed=False,
             invite_only=True,
@@ -3323,6 +3474,14 @@ class StreamAdminTest(ZulipTestCase):
         json = self.assert_json_success(result)
         self.assert_length(json["removed"], 1)
         self.assert_length(json["not_removed"], 0)
+
+        msg = most_recent_message(cordelia)
+        self.assertEqual(msg.recipient.type, Recipient.DIRECT_MESSAGE_GROUP)
+        self.assertEqual(msg.sender_id, self.notification_bot(cordelia.realm).id)
+        self.assertEqual(
+            msg.content,
+            f"@_**Iago|{iago.id}** unsubscribed you from #**hümbüǵ**.",
+        )
 
     def test_cant_remove_others_from_stream_legacy_emails(self) -> None:
         result = self.attempt_unsubscribe_of_principal(
@@ -3337,9 +3496,11 @@ class StreamAdminTest(ZulipTestCase):
         self.assert_json_error(result, "Insufficient permission")
 
     def test_admin_remove_others_from_stream_legacy_emails(self) -> None:
+        cordelia = self.example_user("cordelia")
+        iago = self.example_user("iago")
         result = self.attempt_unsubscribe_of_principal(
-            query_count=15,
-            target_users=[self.example_user("cordelia")],
+            query_count=36,
+            target_users=[cordelia],
             is_realm_admin=True,
             is_subbed=True,
             invite_only=False,
@@ -3350,9 +3511,17 @@ class StreamAdminTest(ZulipTestCase):
         self.assert_length(json["removed"], 1)
         self.assert_length(json["not_removed"], 0)
 
+        msg = most_recent_message(cordelia)
+        self.assertEqual(msg.recipient.type, Recipient.DIRECT_MESSAGE_GROUP)
+        self.assertEqual(msg.sender_id, self.notification_bot(cordelia.realm).id)
+        self.assertEqual(
+            msg.content,
+            f"@_**Iago|{iago.id}** unsubscribed you from #**hümbüǵ**.",
+        )
+
     def test_admin_remove_multiple_users_from_stream_legacy_emails(self) -> None:
         result = self.attempt_unsubscribe_of_principal(
-            query_count=17,
+            query_count=38,
             target_users=[self.example_user("cordelia"), self.example_user("prospero")],
             is_realm_admin=True,
             is_subbed=True,
@@ -3504,6 +3673,346 @@ class StreamAdminTest(ZulipTestCase):
                 recipient__type_id=stream.id, recipient__type=Recipient.STREAM, active=True
             ).exists()
         )
+
+    def test_no_notification_on_self_unsubscribe(self) -> None:
+        """
+        When an admin unsubscribes themselves alongside other users in the
+        same call, the admin should not receive a notification DM for
+        their own unsubscription.
+        """
+        iago = self.example_user("iago")
+        cordelia = self.example_user("cordelia")
+        self.login_user(iago)
+        stream_name = "test_self_unsub_filter"
+        self.make_stream(stream_name)
+        self.subscribe(iago, stream_name)
+        self.subscribe(cordelia, stream_name)
+
+        notification_bot = self.notification_bot(iago.realm)
+        iago_dms_before = UserMessage.objects.filter(
+            user_profile=iago,
+            message__sender_id=notification_bot.id,
+        ).count()
+        cordelia_dms_before = UserMessage.objects.filter(
+            user_profile=cordelia,
+            message__sender_id=notification_bot.id,
+        ).count()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([stream_name]).decode(),
+                    "principals": orjson.dumps([iago.id, cordelia.id]).decode(),
+                },
+            )
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 2)
+
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=cordelia,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            cordelia_dms_before + 1,
+        )
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=iago,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            iago_dms_before,
+        )
+
+    def test_no_notification_for_bot_unsubscription(self) -> None:
+        """
+        When an admin unsubscribes a bot alongside a regular user in the
+        same call, the bot should not receive a notification DM.
+        """
+        iago = self.example_user("iago")
+        hamlet = self.example_user("hamlet")
+        cordelia = self.example_user("cordelia")
+        webhook_bot = self.example_user("webhook_bot")
+        do_change_bot_owner(webhook_bot, bot_owner=hamlet, acting_user=hamlet)
+        self.login_user(iago)
+        stream_name = "test_bot_unsub_filter"
+        self.make_stream(stream_name)
+        self.subscribe(iago, stream_name)
+        self.subscribe(cordelia, stream_name)
+        self.subscribe(webhook_bot, stream_name)
+
+        notification_bot = self.notification_bot(iago.realm)
+        bot_dms_before = UserMessage.objects.filter(
+            user_profile=webhook_bot,
+            message__sender_id=notification_bot.id,
+        ).count()
+        cordelia_dms_before = UserMessage.objects.filter(
+            user_profile=cordelia,
+            message__sender_id=notification_bot.id,
+        ).count()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([stream_name]).decode(),
+                    "principals": orjson.dumps([cordelia.id, webhook_bot.id]).decode(),
+                },
+            )
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 2)
+
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=cordelia,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            cordelia_dms_before + 1,
+        )
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=webhook_bot,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            bot_dms_before,
+        )
+
+    def test_notification_multiple_channels_unsubscription(self) -> None:
+        """
+        When a user is unsubscribed from multiple channels at once, they
+        receive a single DM listing all channels as a bullet list.
+        """
+        cordelia = self.example_user("cordelia")
+        iago = self.example_user("iago")
+        self.login_user(iago)
+
+        stream_names = ["alpha_stream", "beta_stream"]
+        for stream_name in stream_names:
+            self.make_stream(stream_name)
+            self.subscribe(iago, stream_name)
+            self.subscribe(cordelia, stream_name)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps(stream_names).decode(),
+                    "principals": orjson.dumps([cordelia.id]).decode(),
+                },
+            )
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 2)
+
+        msg = most_recent_message(cordelia)
+        self.assertEqual(msg.recipient.type, Recipient.DIRECT_MESSAGE_GROUP)
+        self.assertEqual(msg.sender_id, self.notification_bot(cordelia.realm).id)
+        self.assertEqual(
+            msg.content,
+            f"@_**Iago|{iago.id}** unsubscribed you from the following channels:\n\n"
+            "* #**alpha_stream**\n"
+            "* #**beta_stream**",
+        )
+
+    def test_no_notification_when_bulk_unsubscription_exceeds_limit(self) -> None:
+        """
+        When more than MAX_BULK_SUBSCRIPTION_MESSAGES users are
+        unsubscribed at once, no notification DMs should be sent.
+        """
+        cordelia = self.example_user("cordelia")
+        hamlet = self.example_user("hamlet")
+        iago = self.example_user("iago")
+        self.login_user(iago)
+        stream_name = "test_bulk_unsub"
+        self.make_stream(stream_name)
+        self.subscribe(iago, stream_name)
+        self.subscribe(cordelia, stream_name)
+        self.subscribe(hamlet, stream_name)
+
+        notification_bot = self.notification_bot(iago.realm)
+        msg_count_before = UserMessage.objects.filter(
+            user_profile__in=[cordelia, hamlet],
+            message__sender_id=notification_bot.id,
+        ).count()
+
+        with (
+            self.settings(MAX_BULK_SUBSCRIPTION_MESSAGES=1),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([stream_name]).decode(),
+                    "principals": orjson.dumps([cordelia.id, hamlet.id]).decode(),
+                },
+            )
+
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 2)
+        self.assertFalse(json["messages_sent_to_removed_subscribers"])
+
+        msg_count_after = UserMessage.objects.filter(
+            user_profile__in=[cordelia, hamlet],
+            message__sender_id=notification_bot.id,
+        ).count()
+        self.assertEqual(msg_count_before, msg_count_after)
+
+    def test_no_notification_when_send_messages_disabled(self) -> None:
+        """
+        When `send_messages_to_removed_subscribers=False` is passed,
+        no notification DMs should be sent and the response should not
+        include a `messages_sent_to_removed_subscribers` field.
+        """
+        iago = self.example_user("iago")
+        cordelia = self.example_user("cordelia")
+        self.login_user(iago)
+        stream_name = "test_send_messages_false"
+        self.make_stream(stream_name)
+        self.subscribe(iago, stream_name)
+        self.subscribe(cordelia, stream_name)
+
+        notification_bot = self.notification_bot(iago.realm)
+        cordelia_dms_before = UserMessage.objects.filter(
+            user_profile=cordelia,
+            message__sender_id=notification_bot.id,
+        ).count()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([stream_name]).decode(),
+                    "principals": orjson.dumps([cordelia.id]).decode(),
+                    "send_messages_to_removed_subscribers": orjson.dumps(False).decode(),
+                },
+            )
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 1)
+        self.assertNotIn("messages_sent_to_removed_subscribers", json)
+
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=cordelia,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            cordelia_dms_before,
+        )
+
+    def test_self_unsubscribe_reports_no_messages_sent(self) -> None:
+        """
+        A plain self-unsubscribe sends no DM, so the response reports
+        messages_sent_to_removed_subscribers as False rather than True.
+        """
+        hamlet = self.example_user("hamlet")
+        self.login_user(hamlet)
+        stream_name = "test_self_unsub_field"
+        self.make_stream(stream_name)
+        self.subscribe(hamlet, stream_name)
+
+        notification_bot = self.notification_bot(hamlet.realm)
+        hamlet_dms_before = UserMessage.objects.filter(
+            user_profile=hamlet,
+            message__sender_id=notification_bot.id,
+        ).count()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {"subscriptions": orjson.dumps([stream_name]).decode()},
+            )
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 1)
+        self.assertFalse(json["messages_sent_to_removed_subscribers"])
+
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=hamlet,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            hamlet_dms_before,
+        )
+
+    def test_notification_cap_counts_only_eligible_recipients(self) -> None:
+        """
+        The bulk cap applies to the users who will actually be notified, so
+        a self-unsubscribe and a bot removed in the same call do not count
+        against it and do not block an eligible user's notification.
+        """
+        iago = self.example_user("iago")
+        cordelia = self.example_user("cordelia")
+        webhook_bot = self.example_user("webhook_bot")
+        do_change_bot_owner(webhook_bot, bot_owner=iago, acting_user=iago)
+        self.login_user(iago)
+        stream_name = "test_cap_eligible"
+        self.make_stream(stream_name)
+        for user in [iago, cordelia, webhook_bot]:
+            self.subscribe(user, stream_name)
+
+        notification_bot = self.notification_bot(iago.realm)
+        cordelia_dms_before = UserMessage.objects.filter(
+            user_profile=cordelia,
+            message__sender_id=notification_bot.id,
+        ).count()
+
+        # Three users are removed, but only cordelia is an eligible
+        # recipient, so a cap of 1 must not block her notification.
+        with (
+            self.settings(MAX_BULK_SUBSCRIPTION_MESSAGES=1),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            result = self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([stream_name]).decode(),
+                    "principals": orjson.dumps([iago.id, cordelia.id, webhook_bot.id]).decode(),
+                },
+            )
+        json = self.assert_json_success(result)
+        self.assert_length(json["removed"], 3)
+        self.assertTrue(json["messages_sent_to_removed_subscribers"])
+
+        self.assertEqual(
+            UserMessage.objects.filter(
+                user_profile=cordelia,
+                message__sender_id=notification_bot.id,
+            ).count(),
+            cordelia_dms_before + 1,
+        )
+
+    def test_unsubscriptions_query_count(self) -> None:
+        """
+        Test database query count when unsubscribing users via
+        api/v1/users/me/subscriptions, including the DM notification.
+        """
+        iago = self.example_user("iago")
+        cordelia = self.example_user("cordelia")
+        hamlet = self.example_user("hamlet")
+        self.login_user(iago)
+
+        public_stream = "public_unsub_qc"
+        self.make_stream(public_stream)
+        for user in [iago, cordelia, hamlet]:
+            self.subscribe(user, public_stream)
+        with self.assert_database_query_count(34):
+            self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([public_stream]).decode(),
+                    "principals": orjson.dumps([cordelia.id, hamlet.id]).decode(),
+                },
+            )
+
+        private_stream = "private_unsub_qc"
+        self.make_stream(private_stream, invite_only=True)
+        for user in [iago, cordelia, hamlet]:
+            self.subscribe(user, private_stream)
+        with self.assert_database_query_count(32):
+            self.client_delete(
+                "/json/users/me/subscriptions",
+                {
+                    "subscriptions": orjson.dumps([private_stream]).decode(),
+                    "principals": orjson.dumps([cordelia.id, hamlet.id]).decode(),
+                },
+            )
 
 
 class SubscriptionRestApiTest(ZulipTestCase):
@@ -3909,7 +4418,7 @@ class SubscriptionAPITest(ZulipTestCase):
         self.assertEqual(msg.sender_id, self.notification_bot(self.test_realm).id)
         expected_msg = (
             f"**Public** channel created by @_**{invitee_full_name}|{invitee.id}**. **Description:**\n"
-            "```` quote\n*No description.*\n````"
+            "```quote\n*No description.*\n```"
         )
         self.assertEqual(msg.content, expected_msg)
 
@@ -4255,7 +4764,7 @@ class SubscriptionAPITest(ZulipTestCase):
         self.assertEqual(msg.sender.email, settings.NOTIFICATION_BOT)
         self.assertIn(
             f"**{policy_name}** channel created by @_**{self.test_user.full_name}|{self.test_user.id}**. **Description:**\n"
-            "```` quote",
+            "```quote",
             msg.content,
         )
 
@@ -4266,7 +4775,7 @@ class SubscriptionAPITest(ZulipTestCase):
         streams_to_sub = ["multi_user_stream"]
         with (
             self.capture_send_event_calls(expected_num_events=5) as events,
-            self.assert_database_query_count(45),
+            self.assert_database_query_count(42),
         ):
             self.subscribe_via_post(
                 self.test_user,
@@ -4765,6 +5274,45 @@ class SubscriptionAPITest(ZulipTestCase):
             self.assert_length(event_stream_objects, 1)
             self.assertEqual(event_stream_objects[0]["stream_id"], private.id)
 
+    def test_users_getting_remove_peer_event_via_nested_permission_groups(self) -> None:
+        # Moderators have metadata access to the first channel because
+        # the moderators group is a subgroup of the members group, and
+        # to the second channel via the moderators group directly. When
+        # both channels are processed together, moderators must be
+        # notified about both.
+        hamlet = self.example_user("hamlet")
+        shiva = self.example_user("shiva")
+        realm = hamlet.realm
+        members_group = NamedUserGroup.objects.get(
+            name=SystemGroups.MEMBERS, realm_for_sharding=realm, is_system_group=True
+        )
+        moderators_group = NamedUserGroup.objects.get(
+            name=SystemGroups.MODERATORS, realm_for_sharding=realm, is_system_group=True
+        )
+
+        members_can_subscribe = self.make_stream("members_can_subscribe", invite_only=True)
+        do_change_stream_group_based_setting(
+            members_can_subscribe, "can_subscribe_group", members_group, acting_user=hamlet
+        )
+        moderators_can_add = self.make_stream("moderators_can_add", invite_only=True)
+        do_change_stream_group_based_setting(
+            moderators_can_add, "can_add_subscribers_group", moderators_group, acting_user=hamlet
+        )
+        self.subscribe(hamlet, members_can_subscribe.name)
+        self.subscribe(hamlet, moderators_can_add.name)
+
+        with self.capture_send_event_calls(expected_num_events=6) as events:
+            do_deactivate_user(hamlet, acting_user=None)
+
+        peer_events = [e for e in events if e["event"].get("op") == "peer_remove"]
+        for stream in [members_can_subscribe, moderators_can_add]:
+            notified_user_ids: set[int] = set()
+            for event in peer_events:
+                if stream.id in event["event"]["stream_ids"]:
+                    self.assertEqual(event["event"]["user_ids"], [hamlet.id])
+                    notified_user_ids |= set(event["users"])
+            self.assertIn(shiva.id, notified_user_ids)
+
     def test_bulk_subscribe_many(self) -> None:
         # Create a whole bunch of streams
         streams = [f"stream_{i}" for i in range(30)]
@@ -5175,7 +5723,7 @@ class SubscriptionAPITest(ZulipTestCase):
         ]
 
         # Test creating a public stream when realm does not have a notification stream.
-        with self.assert_database_query_count(45):
+        with self.assert_database_query_count(42):
             self.subscribe_via_post(
                 self.test_user,
                 [new_streams[0]],
@@ -5183,7 +5731,7 @@ class SubscriptionAPITest(ZulipTestCase):
             )
 
         # Test creating private stream.
-        with self.assert_database_query_count(52):
+        with self.assert_database_query_count(49):
             self.subscribe_via_post(
                 self.test_user,
                 [new_streams[1]],
@@ -5195,7 +5743,7 @@ class SubscriptionAPITest(ZulipTestCase):
         new_stream_announcements_stream = get_stream(self.streams[0], self.test_realm)
         self.test_realm.new_stream_announcements_stream_id = new_stream_announcements_stream.id
         self.test_realm.save()
-        with self.assert_database_query_count(57):
+        with self.assert_database_query_count(50):
             self.subscribe_via_post(
                 self.test_user,
                 [new_streams[2]],
@@ -5389,11 +5937,12 @@ class SubscriptionAPITest(ZulipTestCase):
         # the bot should send DMs to all the newly subscribed users, but
         # no announcement message.
         now = timezone_now()
-        response = self.subscribe_via_post(
-            desdemona,
-            [test_channel.name],
-            principals_dict,
-        )
+        with self.assert_database_query_count(40):
+            response = self.subscribe_via_post(
+                desdemona,
+                [test_channel.name],
+                principals_dict,
+            )
         data = self.assert_json_success(response)
         self.assertEqual(data["new_subscription_messages_sent"], True)
 
@@ -5418,11 +5967,12 @@ class SubscriptionAPITest(ZulipTestCase):
         # we expect an announcement message and new channel message,
         # but no DM notifications.
         now = timezone_now()
-        response = self.subscribe_via_post(
-            desdemona,
-            ["test B"],
-            principals_dict,
-        )
+        with self.assert_database_query_count(50):
+            response = self.subscribe_via_post(
+                desdemona,
+                ["test B"],
+                principals_dict,
+            )
         data = self.assert_json_success(response)
         self.assertEqual(data["new_subscription_messages_sent"], True)
 
@@ -5462,7 +6012,7 @@ class SubscriptionAPITest(ZulipTestCase):
         self.assertEqual(
             new_channel_message[0].content,
             f"**Public** channel created by @_**{desdemona.full_name}|{desdemona.id}**. **Description:**\n"
-            "```` quote\n*No description.*\n````",
+            "```quote\n*No description.*\n```",
         )
 
         # When subscribing to an already existing channel, if the number of new
@@ -5470,7 +6020,10 @@ class SubscriptionAPITest(ZulipTestCase):
         # be sent.
         now = timezone_now()
         test_channel = self.make_stream("test C")
-        with self.settings(MAX_BULK_NEW_SUBSCRIPTION_MESSAGES=5):
+        with (
+            self.settings(MAX_BULK_SUBSCRIPTION_MESSAGES=5),
+            self.assert_database_query_count(19),
+        ):
             response = self.subscribe_via_post(
                 desdemona,
                 [test_channel.name],
@@ -5501,7 +6054,10 @@ class SubscriptionAPITest(ZulipTestCase):
         # still expect an announcement message and new channel
         # message (and no DM notifications).
         now = timezone_now()
-        with self.settings(MAX_BULK_NEW_SUBSCRIPTION_MESSAGES=5):
+        with (
+            self.settings(MAX_BULK_SUBSCRIPTION_MESSAGES=5),
+            self.assert_database_query_count(50),
+        ):
             response = self.subscribe_via_post(
                 desdemona,
                 ["test D"],
@@ -5546,22 +6102,69 @@ class SubscriptionAPITest(ZulipTestCase):
         self.assertEqual(
             new_channel_message[0].content,
             f"**Public** channel created by @_**{desdemona.full_name}|{desdemona.id}**. **Description:**\n"
-            "```` quote\n*No description.*\n````",
+            "```quote\n*No description.*\n```",
         )
 
         # When send_new_subscription_messages is false, confirm that the
         # response doesn't include new_subscription_messages_sent boolean
         # field.
-        response = self.subscribe_via_post(
-            desdemona,
-            ["test E"],
-            dict(
-                principals=orjson.dumps(user_ids).decode(),
-                send_new_subscription_messages=orjson.dumps(False).decode(),
-            ),
-        )
+        with self.assert_database_query_count(42):
+            response = self.subscribe_via_post(
+                desdemona,
+                ["test E"],
+                dict(
+                    principals=orjson.dumps(user_ids).decode(),
+                    send_new_subscription_messages=orjson.dumps(False).decode(),
+                ),
+            )
         data = self.assert_json_success(response)
         self.assertNotIn("new_subscription_messages_sent", data)
+
+    def test_notification_bot_dms_query_count(self) -> None:
+        """
+        Each user subscribed to a channel by someone else gets a
+        Notification Bot DM. This checks how the database queries for
+        those DMs depend on the number of users, and on whether each
+        user already has a DM conversation with Notification Bot.
+        """
+        iago = self.example_user("iago")
+        notification_bot = self.notification_bot(iago.realm)
+        users = [
+            self.example_user(name)
+            for name in ["cordelia", "hamlet", "othello", "prospero", "aaron", "ZOE"]
+        ]
+
+        def has_dm_conversation_with_notification_bot(user: UserProfile) -> bool:
+            return get_direct_message_group([notification_bot.id, user.id]) is not None
+
+        def subscribe_with_dms(
+            channel_name: str, subscribers: list[UserProfile], query_count: int
+        ) -> None:
+            self.make_stream(channel_name)
+            with self.assert_database_query_count(query_count):
+                response = self.subscribe_via_post(
+                    iago,
+                    [channel_name],
+                    dict(principals=orjson.dumps([user.id for user in subscribers]).decode()),
+                )
+            data = self.assert_json_success(response)
+            self.assertEqual(data["new_subscription_messages_sent"], True)
+            for user in subscribers:
+                message = most_recent_message(user)
+                self.assertEqual(message.sender_id, notification_bot.id)
+                self.assertEqual(
+                    message.content,
+                    f"@_**Iago|{iago.id}** subscribed you to #**{channel_name}**.",
+                )
+
+        # The number of queries doesn't depend on the number of users.
+        self.assertFalse(any(has_dm_conversation_with_notification_bot(user) for user in users))
+        subscribe_with_dms("first DMs to 2 users", users[:2], 40)
+        subscribe_with_dms("first DMs to 4 users", users[2:], 40)
+        self.assertTrue(all(has_dm_conversation_with_notification_bot(user) for user in users))
+
+        subscribe_with_dms("DMs to 2 users", users[:2], 34)
+        subscribe_with_dms("DMs to 4 users", users[:4], 34)
 
 
 class InviteOnlyStreamTest(ZulipTestCase):

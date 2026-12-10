@@ -26,7 +26,6 @@ import * as util from "./util.ts";
 type IconData = {
     title?: string | undefined;
     title_html?: string | undefined;
-    is_spectator: boolean;
 } & (
     | {
           zulip_icon: string;
@@ -545,9 +544,14 @@ export class Filter {
     }
 
     static convert_term_to_suggestion(term: NarrowCanonicalTerm): NarrowTermSuggestion {
+        // There is no search syntax for an unknown user, so the
+        // operand is left for the user to fill in.
+        const has_unknown_user =
+            term.operand === filter_util.UNKNOWN_USER_ID ||
+            (Array.isArray(term.operand) && term.operand.includes(filter_util.UNKNOWN_USER_ID));
         return {
             operator: term.operator,
-            operand: String(term.operand),
+            operand: has_unknown_user ? "" : String(term.operand),
             negated: term.negated,
         };
     }
@@ -1103,6 +1107,28 @@ export class Filter {
         return adjusted_terms;
     }
 
+    static get_dm_title_user_name(user_id: number): string {
+        const ignore_missing = true;
+        const person = people.maybe_get_user_by_id(user_id, ignore_missing);
+        if (!person) {
+            if (user_id === filter_util.UNKNOWN_USER_ID) {
+                return people.INACCESSIBLE_USER_NAME;
+            }
+            return $t({defaultMessage: "Unknown user ({user_id})"}, {user_id});
+        }
+        if (muted_users.is_user_muted(person.user_id)) {
+            if (people.should_add_guest_user_indicator(person.user_id)) {
+                return $t({defaultMessage: "Muted user (guest)"});
+            }
+
+            return $t({defaultMessage: "Muted user"});
+        }
+        if (people.should_add_guest_user_indicator(person.user_id)) {
+            return $t({defaultMessage: "{name} (guest)"}, {name: person.full_name});
+        }
+        return person.full_name;
+    }
+
     setup_filter(terms: NarrowTerm[]): void {
         this._terms = this.fix_terms(terms);
         this.cached_sorted_terms_for_comparison = undefined;
@@ -1491,7 +1517,6 @@ export class Filter {
         title_html?: string;
         description?: string | undefined;
         link?: string | undefined;
-        is_spectator: boolean;
     }): IconData {
         // We have special icons for the simple narrows available for the via sidebars.
         const term_types = this.sorted_term_types();
@@ -1569,10 +1594,10 @@ export class Filter {
         // Nice explanatory titles for common views.
         const term_types = this.sorted_term_types();
         if (
-            (term_types.length === 3 && _.isEqual(term_types, ["channel", "topic", "near"])) ||
-            (term_types.length === 3 && _.isEqual(term_types, ["channel", "topic", "with"])) ||
-            (term_types.length === 2 && _.isEqual(term_types, ["channel", "topic"])) ||
-            (term_types.length === 1 && _.isEqual(term_types, ["channel"]))
+            _.isEqual(term_types, ["channel", "topic", "near"]) ||
+            _.isEqual(term_types, ["channel", "topic", "with"]) ||
+            _.isEqual(term_types, ["channel", "topic"]) ||
+            _.isEqual(term_types, ["channel"])
         ) {
             const sub = stream_data.get_sub_by_id_string(
                 this.terms_with_operator("channel")[0]!.operand,
@@ -1584,9 +1609,9 @@ export class Filter {
         }
         const ignore_missing = true;
         if (
-            (term_types.length === 2 && _.isEqual(term_types, ["dm", "near"])) ||
-            (term_types.length === 2 && _.isEqual(term_types, ["dm", "with"])) ||
-            (term_types.length === 1 && _.isEqual(term_types, ["dm"]))
+            _.isEqual(term_types, ["dm", "near"]) ||
+            _.isEqual(term_types, ["dm", "with"]) ||
+            _.isEqual(term_types, ["dm"])
         ) {
             const user_ids = this.terms_with_operator("dm")[0]!.operand;
             if (user_ids.length === 1) {
@@ -1595,23 +1620,7 @@ export class Filter {
                     return $t({defaultMessage: "Messages with yourself"});
                 }
             }
-            const names = user_ids.map((user_id) => {
-                const person = people.maybe_get_user_by_id(user_id, ignore_missing);
-                if (!person) {
-                    return $t({defaultMessage: "Unknown user ({user_id})"}, {user_id});
-                }
-                if (muted_users.is_user_muted(person.user_id)) {
-                    if (people.should_add_guest_user_indicator(person.user_id)) {
-                        return $t({defaultMessage: "Muted user (guest)"});
-                    }
-
-                    return $t({defaultMessage: "Muted user"});
-                }
-                if (people.should_add_guest_user_indicator(person.user_id)) {
-                    return $t({defaultMessage: "{name} (guest)"}, {name: person.full_name});
-                }
-                return person.full_name;
-            });
+            const names = user_ids.map((user_id) => Filter.get_dm_title_user_name(user_id));
             names.sort(util.make_strcmp());
             return util.format_array_as_list(names, "long", "conjunction");
         }
@@ -1938,6 +1947,14 @@ export class Filter {
             return true;
         }
         return false;
+    }
+
+    should_hide_channel_name_in_recipient_row(): boolean {
+        // Common narrows display a navbar title, which for views with a
+        // channel term is the channel name, so we don't repeat it in
+        // every recipient row. Other views, like `near` views, open the
+        // search bar in place of the navbar title.
+        return this.is_common_narrow() && this.has_operator("channel");
     }
 
     can_show_next_unread_dm_conversation_button(): boolean {

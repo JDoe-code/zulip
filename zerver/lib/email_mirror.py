@@ -439,6 +439,9 @@ def check_access_for_channel_email_address(channel_email_address: ChannelEmailAd
     else:
         user_for_access_check = sender
 
+    if not is_user_active(user_for_access_check):
+        raise JsonableError(_("Sending user is not active. Ignoring this channel message email."))
+
     # Raises JsonableError on permission denied
     access_stream_for_send_message(user_for_access_check, channel, forwarder_user_profile=None)
 
@@ -503,7 +506,6 @@ def process_missed_message(to: str, message: EmailMessage) -> None:
 
     body = construct_zulip_body(message, topic_name, user_profile.realm, sender=user_profile)
 
-    assert recipient is not None
     if recipient.type == Recipient.STREAM:
         stream = get_stream_by_id_in_realm(recipient.type_id, user_profile.realm)
         send_mm_reply_to_stream(user_profile, stream, topic_name, body)
@@ -564,6 +566,10 @@ def process_message(message: EmailMessage, rcpt_to: str | None = None) -> None:
 def validate_to_address(address: str, rate_limit: bool = True) -> None:
     if is_missed_message_address(address):
         mm_address = get_usable_missed_message_address(address)
+        if not is_user_active(mm_address.user_profile):
+            raise JsonableError(
+                _("Sending user is not active. Ignoring this message notification email.")
+            )
         if mm_address.message.recipient.type == Recipient.STREAM:
             # ACL's on DMs are harder to apply simply, so we
             # just check channel messages.

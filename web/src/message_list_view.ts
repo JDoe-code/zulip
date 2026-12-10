@@ -48,6 +48,8 @@ import type {TopicLink} from "./types.ts";
 import * as typing_data from "./typing_data.ts";
 import * as typing_events from "./typing_events.ts";
 import * as ui_util from "./ui_util.ts";
+import * as user_status from "./user_status.ts";
+import type {UserStatusEmojiInfo} from "./user_status.ts";
 import * as user_topics from "./user_topics.ts";
 import type {AllVisibilityPolicies} from "./user_topics.ts";
 import * as util from "./util.ts";
@@ -75,6 +77,7 @@ export type MessageContainer = {
     sender_is_deactivated: boolean;
     should_add_guest_indicator_for_sender: boolean;
     small_avatar_url: string;
+    status_emoji_info: UserStatusEmojiInfo | undefined;
     status_message: string | false;
     stream_url?: string;
     pm_with_url?: string;
@@ -477,6 +480,14 @@ export function populate_group_from_message(
     };
 }
 
+// Reaction and reminder events update rendered message rows in
+// place, so each render, including a redraw of an existing message
+// group, needs to look these up again.
+function update_reactions_and_reminders(message: Message): void {
+    message.message_reactions = reactions.get_message_reactions(message);
+    message.reminders = message_reminder.get_reminders(message.id) ?? [];
+}
+
 // MessageListView is the module responsible for rendering a
 // MessageList into the DOM, and maintaining it over time.
 //
@@ -597,6 +608,7 @@ export class MessageListView {
         sender_is_guest: boolean;
         sender_is_deactivated: boolean;
         should_add_guest_indicator_for_sender: boolean;
+        status_emoji_info: UserStatusEmojiInfo | undefined;
         is_hidden: boolean;
         mention_classname: string | undefined;
         include_sender: boolean;
@@ -681,6 +693,7 @@ export class MessageListView {
         const should_add_guest_indicator_for_sender = people.should_add_guest_user_indicator(
             message.sender_id,
         );
+        const status_emoji_info = user_status.get_status_emoji(message.sender_id);
 
         const small_avatar_url = is_hidden
             ? people.get_muted_user_avatar_url()
@@ -699,6 +712,7 @@ export class MessageListView {
             sender_is_guest,
             sender_is_deactivated,
             should_add_guest_indicator_for_sender,
+            status_emoji_info,
             is_hidden,
             mention_classname,
             include_sender,
@@ -987,10 +1001,6 @@ export class MessageListView {
         };
 
         for (const message of messages) {
-            const message_reactions = reactions.get_message_reactions(message);
-            message.message_reactions = message_reactions;
-            message.reminders = message_reminder.get_reminders(message.id) ?? [];
-
             // These will be used to build the message container
             let include_recipient = false;
             let stream_url;
@@ -1279,10 +1289,7 @@ export class MessageListView {
     }
 
     _get_message_template(message_container: MessageContainer): string {
-        const msg_reactions = reactions.get_message_reactions(message_container.msg);
-        message_container.msg.message_reactions = msg_reactions;
-        message_container.msg.reminders =
-            message_reminder.get_reminders(message_container.msg.id) ?? [];
+        update_reactions_and_reminders(message_container.msg);
         let invite_only;
         let is_web_public;
         let is_archived;
@@ -1305,12 +1312,20 @@ export class MessageListView {
     _render_group(opts: {message_groups: MessageGroup[]; use_match_properties: boolean}): JQuery {
         const message_groups = opts.message_groups;
         const use_match_properties = opts.use_match_properties;
+        const hide_channel_name = this.list.data.filter.should_hide_channel_name_in_recipient_row();
+
+        for (const message_group of message_groups) {
+            for (const message_container of message_group.message_containers) {
+                update_reactions_and_reminders(message_container.msg);
+            }
+        }
 
         return $(
             render_message_group({
                 message_groups,
                 use_match_properties,
                 message_list_id: this.list.id,
+                hide_channel_name,
             }),
         );
     }
@@ -1842,7 +1857,8 @@ export class MessageListView {
             preserved_properties,
         );
 
-        const $rendered_recipient_row = $(render_recipient_row(group));
+        const hide_channel_name = this.list.data.filter.should_hide_channel_name_in_recipient_row();
+        const $rendered_recipient_row = $(render_recipient_row({...group, hide_channel_name}));
 
         $header.replaceWith($rendered_recipient_row);
     }
@@ -2258,10 +2274,10 @@ export class MessageListView {
             });
         }
 
-        const navbar_bottom = $("#navbar-fixed-container").outerHeight()!;
+        const message_feed_visible_top = message_viewport.message_feed_visible_top();
         /* We need date to be properly visible on the header, so partially visible headers
            who are about to be scrolled out of view are not acceptable. */
-        const partially_hidden_header_position = navbar_bottom - 1;
+        const partially_hidden_header_position = message_feed_visible_top - 1;
 
         function is_sticky(header: Element): number {
             // header has a box-shadow of `1px` at top but since it doesn't impact
@@ -2270,7 +2286,7 @@ export class MessageListView {
             // This value is dependent upon space between two `recipient_row` message groups.
             const margin_between_recipient_rows = 10;
             const sticky_or_about_to_be_sticky_header_position =
-                navbar_bottom + header_props.height + margin_between_recipient_rows;
+                message_feed_visible_top + header_props.height + margin_between_recipient_rows;
             if (header_props.top < partially_hidden_header_position) {
                 return -1;
             }

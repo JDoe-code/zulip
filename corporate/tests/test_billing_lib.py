@@ -8,6 +8,7 @@ from typing import cast
 from unittest import mock
 from unittest.mock import Mock, patch
 
+import certifi
 import stripe
 import time_machine
 from django.conf import settings
@@ -78,6 +79,9 @@ from zilencer.models import (
 
 
 class BillingHelpersTest(ZulipTestCase):
+    def test_stripe_ca_bundle_path(self) -> None:
+        self.assertEqual(stripe.ca_bundle_path, certifi.where())
+
     def test_next_month(self) -> None:
         anchor = datetime(2019, 12, 31, 1, 2, 3, tzinfo=timezone.utc)
         period_boundaries = [
@@ -1650,9 +1654,7 @@ class TestSupportBillingHelpers(StripeTestCase):
         assert customer.stripe_customer_id is not None
         [charge] = iter(stripe.Charge.list(customer=customer.stripe_customer_id))
         self.assertEqual(1200 * self.seat_count, charge.amount)
-        stripe_customer_id = customer.stripe_customer_id
-        assert stripe_customer_id is not None
-        [invoice] = iter(stripe.Invoice.list(customer=stripe_customer_id))
+        [invoice] = iter(stripe.Invoice.list(customer=customer.stripe_customer_id))
         self.assertEqual(
             [1200 * self.seat_count],
             [item.amount for item in invoice.lines],
@@ -1675,9 +1677,7 @@ class TestSupportBillingHelpers(StripeTestCase):
             )
         [charge, _] = iter(stripe.Charge.list(customer=customer.stripe_customer_id))
         self.assertEqual(6000 * self.seat_count, charge.amount)
-        stripe_customer_id = customer.stripe_customer_id
-        assert stripe_customer_id is not None
-        [invoice, _] = iter(stripe.Invoice.list(customer=stripe_customer_id))
+        [invoice, _] = iter(stripe.Invoice.list(customer=customer.stripe_customer_id))
         self.assertEqual(
             [6000 * self.seat_count],
             [item.amount for item in invoice.lines],
@@ -1699,9 +1699,7 @@ class TestSupportBillingHelpers(StripeTestCase):
         plan.next_invoice_date = self.next_year
         plan.save(update_fields=["next_invoice_date"])
         invoice_plans_as_needed(self.next_year + timedelta(days=10))
-        stripe_customer_id = customer.stripe_customer_id
-        assert stripe_customer_id is not None
-        [invoice, _, _] = iter(stripe.Invoice.list(customer=stripe_customer_id))
+        [invoice, _, _] = iter(stripe.Invoice.list(customer=customer.stripe_customer_id))
         self.assertEqual([4000 * self.seat_count], [item.amount for item in invoice.lines])
         realm_audit_log = RealmAuditLog.objects.filter(
             event_type=AuditLogEventType.REALM_DISCOUNT_CHANGED
